@@ -53,6 +53,20 @@ def find_multiple(n: int, k: int):
     return n + k - (n % k)
 
 
+def get_cuda_autocast_dtype():
+    try:
+        autocast_enabled = torch.is_autocast_enabled("cuda")
+    except TypeError:
+        autocast_enabled = torch.is_autocast_enabled()
+    if not autocast_enabled:
+        return None
+    try:
+        dtype = torch.get_autocast_dtype("cuda")
+    except AttributeError:
+        dtype = torch.get_autocast_gpu_dtype()
+    return dtype if dtype in (torch.float16, torch.bfloat16) else None
+
+
 @lru_cache(maxsize=16)
 def get_causal_mask(seq_q, seq_k, device):
     offset = seq_k - seq_q
@@ -186,13 +200,25 @@ class Attention(nn.Module):
             output = self.naive_attention(xq, keys, values, is_causal=is_causal)
             output = output.transpose(1, 2).contiguous()
         else:
-            output = flash_attn_func(
-                xq,
-                xk,
-                xv,
-                causal=is_causal,
-                dropout_p=self.attn_dropout_p if self.training else 0,
-            )
+            if xq.dtype not in (torch.float16, torch.bfloat16):
+                autocast_dtype = get_cuda_autocast_dtype()
+                if autocast_dtype is not None:
+                    xq = xq.to(autocast_dtype)
+                    xk = xk.to(autocast_dtype)
+                    xv = xv.to(autocast_dtype)
+
+            if xq.dtype in (torch.float16, torch.bfloat16):
+                output = flash_attn_func(
+                    xq,
+                    xk,
+                    xv,
+                    causal=is_causal,
+                    dropout_p=self.attn_dropout_p if self.training else 0,
+                )
+            else:
+                xq, xk, xv = map(lambda x: x.transpose(1, 2), (xq, xk, xv))
+                output = self.naive_attention(xq, xk, xv, is_causal=is_causal)
+                output = output.transpose(1, 2).contiguous()
 
         output = output.view(bsz, seqlen, self.dim)
 
