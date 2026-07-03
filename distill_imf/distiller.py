@@ -166,6 +166,13 @@ class SphereARMeanFlowTrainer(nn.Module):
     def _expand_image_values(self, values, num_positions):
         return values.view(-1, 1).expand(-1, num_positions).reshape(-1)
 
+    def _ddp_zero_anchor(self, loss):
+        anchor = loss.new_zeros(())
+        for param in self.parameters():
+            if param.requires_grad and param.numel() > 0:
+                anchor = anchor + param.reshape(-1)[0].float() * 0.0
+        return anchor
+
     def meanflow_loss(self, class_id, clean_latents, position_indices=None):
         bsz, seq_len, latent_dim = clean_latents.shape
         if position_indices is None:
@@ -265,21 +272,25 @@ class SphereARMeanFlowTrainer(nn.Module):
                 t_max=cfg_t_max,
             )
 
-        u, dudt = torch.func.jvp(
-            fn,
-            (z_t, t, r),
-            (v_c, torch.ones_like(t), torch.zeros_like(r)),
-        )
-        compound_u = u + h.view(-1, 1) * dudt.detach()
-        v_for_loss = self.meanflow_head(
+        # Keep the loss-carrying u/v outputs on a regular autograd path. The
+        # JVP is only used for the stop-gradient derivative term in the iMF
+        # target, so it should not build a reverse-mode graph through params.
+        with torch.no_grad():
+            _, dudt = torch.func.jvp(
+                fn,
+                (z_t, t, r),
+                (v_c.detach(), torch.ones_like(t), torch.zeros_like(r)),
+            )
+        u, v_for_loss = self.meanflow_head(
             z_t,
             h,
             cond_for_u,
-            mode="v",
+            mode="both",
             omega=omega,
             t_min=cfg_t_min,
             t_max=cfg_t_max,
         )
+        compound_u = u + h.view(-1, 1) * dudt.detach()
 
         loss_u_per_token = squared_sum(compound_u, v_g).view(bsz, num_pos)
         loss_v_per_token = squared_sum(v_for_loss, v_g).view(bsz, num_pos)
@@ -288,6 +299,9 @@ class SphereARMeanFlowTrainer(nn.Module):
         loss_values = adaptive_weight(
             loss_u_raw, self.norm_p, self.norm_eps
         ) + adaptive_weight(loss_v_raw, self.norm_p, self.norm_eps)
+        loss = loss_values.mean()
+        if self.training:
+            loss = loss + self._ddp_zero_anchor(loss)
 
         logs = {
             "imf_h": h_img.mean().detach(),
@@ -301,7 +315,7 @@ class SphereARMeanFlowTrainer(nn.Module):
             "imf_loss_v": (v_for_loss.float() - v_g.float()).pow(2).mean().detach(),
             "imf_num_positions": torch.tensor(float(num_pos), device=x0.device),
         }
-        return loss_values.mean(), logs
+        return loss, logs
 
     def forward(self, images, class_id, position_indices=None):
         clean_latents = self.encode_real_latents(images)

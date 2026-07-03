@@ -82,4 +82,6 @@ class MeanFlowHead(nn.Module):
             return self.net.final_layer(x, y)
         if mode == "v":
             return self.v_final_layer(x, y)
+        if mode == "both":
+            return self.net.final_layer(x, y), self.v_final_layer(x, y)
         raise ValueError(f"Unknown MeanFlowHead mode: {mode}")
