@@ -40,7 +40,8 @@ def numpy_seed(seed, *addl_seeds):
 def build_flat_index(outer_path: str, idx_path: str):
     if os.path.exists(idx_path):
         print(f"Index file {idx_path} already exists. Skipping index building.")
-        return pickle.load(open(idx_path, "rb"))
+        with open(idx_path, "rb") as f:
+            return pickle.load(f)
     entries = []  # (offset, size, label)
     cats = set()
     idx = 0
@@ -66,7 +67,9 @@ def build_flat_index(outer_path: str, idx_path: str):
 
     flat = [(off, size, cat2idx[c]) for off, size, c in entries]
 
-    os.makedirs(os.path.dirname(idx_path), exist_ok=True)
+    index_dir = os.path.dirname(idx_path)
+    if index_dir:
+        os.makedirs(index_dir, exist_ok=True)
     with open(idx_path, "wb") as f:
         pickle.dump(
             flat,
@@ -86,10 +89,19 @@ class ImageNetTarDataset(Dataset):
     def __init__(
         self,
         tar_file,
+        index_file=None,
     ):
         self.tar_file = tar_file
         self.tar_handle = None
-        self.files = build_flat_index(tar_file, tar_file + ".index")
+        if index_file:
+            _, ext = os.path.splitext(index_file)
+            if index_file.endswith(os.sep) or os.path.isdir(index_file) or not ext:
+                index_file = os.path.join(
+                    index_file, os.path.basename(tar_file) + ".index"
+                )
+        else:
+            index_file = tar_file + ".index"
+        self.files = build_flat_index(tar_file, index_file)
         self.num_examples = len(self.files)
 
     def __len__(self):
@@ -226,8 +238,9 @@ class ImageCropDataset(Dataset):
 
 def build_dataset(args):
     # use tarred imagenet dataset if data_path ends with .tar
+    data_index_path = getattr(args, "data_index_path", "")
     raw_dataset = (
-        ImageNetTarDataset(args.data_path)
+        ImageNetTarDataset(args.data_path, data_index_path or None)
         if args.data_path.endswith(".tar")
         else ImageFolder(args.data_path)
     )

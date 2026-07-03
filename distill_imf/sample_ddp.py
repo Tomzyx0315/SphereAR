@@ -29,8 +29,8 @@ from tqdm import tqdm
 
 from SphereAR.model import create_model, get_model_args
 from SphereAR.utils import requires_grad
-from distill_cm.distiller import SphereARConsistencyDistiller, karras_sigmas
-from distill_cm.heads import ConsistencyHead
+from distill_imf.distiller import SphereARMeanFlowTrainer
+from distill_imf.heads import MeanFlowHead
 
 
 def safe_path_part(value):
@@ -60,41 +60,29 @@ def create_npz_from_sample_folder(sample_dir, num=50_000, keep_pngs=False):
     return npz_path
 
 
-def load_teacher(args, device):
-    teacher = create_model(args, device)
-    checkpoint = torch.load(args.teacher_ckpt, map_location="cpu", weights_only=False)
-    if "ema" in checkpoint and not args.teacher_no_ema:
-        state = checkpoint["ema"]
-    elif "model" in checkpoint:
-        state = checkpoint["model"]
+def load_checkpoint(args, model, meanflow_head):
+    checkpoint = torch.load(args.imf_ckpt, map_location="cpu", weights_only=False)
+    use_ema = not args.no_ema
+    if use_ema and "ema_model" in checkpoint and "ema_meanflow_head" in checkpoint:
+        model_state = checkpoint["ema_model"]
+        head_state = checkpoint["ema_meanflow_head"]
     else:
-        raise ValueError(f"Cannot find model weights in {args.teacher_ckpt}")
-    teacher.load_state_dict(state, strict=True)
-    teacher.eval()
-    requires_grad(teacher, False)
-    return teacher
-
-
-def parse_sampling_sigmas(args, device):
-    if args.sampling_sigmas:
-        values = [float(part) for part in args.sampling_sigmas.split(",") if part]
-        if not values:
-            raise ValueError("--sampling-sigmas did not contain any values.")
-        return values
-    if args.num_consistency_steps <= 1:
-        return [args.sigma_max]
-    sigmas = karras_sigmas(
-        args.num_consistency_steps,
-        args.sigma_min,
-        args.sigma_max,
-        args.rho,
-        device,
-    )
-    return [float(value.item()) for value in sigmas]
+        if use_ema:
+            print("EMA weights not found; falling back to online weights.")
+        model_state = checkpoint["model"]
+        head_state = checkpoint["meanflow_head"]
+    model.load_state_dict(model_state, strict=True)
+    meanflow_head.load_state_dict(head_state, strict=True)
+    return use_ema and "ema_model" in checkpoint and "ema_meanflow_head" in checkpoint
 
 
 def main(args):
     assert torch.cuda.is_available(), "DDP sampling requires CUDA."
+    if args.num_sampling_steps < 1:
+        raise ValueError("--num-sampling-steps must be >= 1.")
+    if not (0.0 <= args.sample_t_min < args.sample_t_max <= 1.0):
+        raise ValueError("--sample-t-min/max must satisfy 0 <= min < max <= 1.")
+
     dist.init_process_group("nccl")
     rank = dist.get_rank()
     device = rank % torch.cuda.device_count()
@@ -103,42 +91,31 @@ def main(args):
     torch.manual_seed(seed)
     torch.set_grad_enabled(False)
 
-    teacher = load_teacher(args, device)
-    student_head = ConsistencyHead(teacher.head).to(device)
-    checkpoint = torch.load(args.distill_ckpt, map_location="cpu", weights_only=False)
-    if args.head == "target" and "target_head" in checkpoint:
-        student_key = "target_head"
-    else:
-        student_key = "student_head"
-    student_head.load_state_dict(checkpoint[student_key], strict=True)
-    student_head.eval()
+    model = create_model(args, device)
+    meanflow_head = MeanFlowHead(model.head).to(device)
+    used_ema = load_checkpoint(args, model, meanflow_head)
+    model.eval()
+    meanflow_head.eval()
+    requires_grad(model, False)
+    requires_grad(meanflow_head, False)
 
-    distiller = SphereARConsistencyDistiller(
-        teacher=teacher,
-        student_head=student_head,
-        target_head=student_head,
-        cfg_scale=args.cfg_scale,
-        cfg_schedule=args.cfg_schedule,
-        sigma_min=args.sigma_min,
-        sigma_max=args.sigma_max,
-        rho=args.rho,
-        sigma_data=args.sigma_data,
-        weight_schedule=args.weight_schedule,
-        loss_norm="l2",
-        normalize_denoised=args.normalize_denoised,
+    trainer = SphereARMeanFlowTrainer(
+        model=model,
+        meanflow_head=meanflow_head,
+        sample_omega=args.sample_omega,
+        sample_t_min=args.sample_t_min,
+        sample_t_max=args.sample_t_max,
     )
-    sampling_sigmas = parse_sampling_sigmas(args, device)
+    trainer.eval()
 
     model_string_name = args.model.replace("/", "-")
-    ckpt_string_name = checkpoint_string(args.distill_ckpt)
-    sigma_name = "-".join(f"{sigma:g}" for sigma in sampling_sigmas)
+    ckpt_string_name = checkpoint_string(args.imf_ckpt)
     folder_name = (
-        f"{model_string_name}-cm-{ckpt_string_name}-size-{args.image_size}-"
-        f"cfg-{args.cfg_scale}-{args.cfg_schedule}-sigmas-{safe_path_part(sigma_name)}-"
-        f"seed-{args.seed}-n-{args.num_fid_samples}"
+        f"{model_string_name}-imf-{ckpt_string_name}-size-{args.image_size}-"
+        f"omega-{args.sample_omega}-interval-{args.sample_t_min}-{args.sample_t_max}-"
+        f"steps-{args.num_sampling_steps}-seed-{args.seed}-n-{args.num_fid_samples}"
     )
-    if args.teacher_no_ema:
-        folder_name += "-teacher-noema"
+    folder_name += "-ema" if used_ema else "-online"
     if args.sample_name:
         folder_name = safe_path_part(args.sample_name)
     sample_folder_dir = f"{args.sample_dir}/{folder_name}"
@@ -152,7 +129,12 @@ def main(args):
     if rank == 0:
         os.makedirs(sample_folder_dir, exist_ok=True)
         print(f"Saving .png samples at {sample_folder_dir}")
-        print(f"Sampling sigmas: {sampling_sigmas}")
+        print(
+            f"iMF sampling: steps={args.num_sampling_steps}, "
+            f"omega={args.sample_omega}, "
+            f"interval=[{args.sample_t_min}, {args.sample_t_max}], "
+            f"weights={'EMA' if used_ema else 'online'}"
+        )
     dist.barrier()
 
     n = args.per_proc_batch_size
@@ -176,10 +158,10 @@ def main(args):
             else torch.no_grad()
         )
         with context:
-            latents = distiller.generate_latents_autoregressive(
-                class_id, sampling_sigmas=sampling_sigmas
+            latents = trainer.generate_latents_autoregressive(
+                class_id, num_steps=args.num_sampling_steps
             )
-            samples = distiller.decode_latents(latents)
+            samples = trainer.decode_latents(latents)
         samples = (
             torch.clamp(127.5 * samples + 128.0, 0, 255)
             .permute(0, 2, 3, 1)
@@ -205,53 +187,21 @@ def main(args):
 
 if __name__ == "__main__":
     parser = get_model_args()
-    parser.add_argument("--teacher-ckpt", type=str, required=True)
-    parser.add_argument("--teacher-no-ema", action="store_true")
-    parser.add_argument("--distill-ckpt", type=str, required=True)
+    parser.add_argument("--imf-ckpt", type=str, required=True)
+    parser.add_argument("--no-ema", action="store_true")
+    parser.add_argument(
+        "--compile-model",
+        action="store_true",
+        help="Keep SphereAR torch.compile decorators active during iMF sampling.",
+    )
     parser.add_argument("--sample-dir", type=str, default="samples")
     parser.add_argument("--sample-name", type=str, default="")
     parser.add_argument("--per-proc-batch-size", type=int, default=32)
     parser.add_argument("--num-fid-samples", type=int, default=50000)
-    parser.add_argument("--cfg-scale", type=float, default=1.0)
-    parser.add_argument(
-        "--cfg-schedule", type=str, default="linear", choices=["linear", "constant"]
-    )
-    parser.add_argument("--sigma-min", type=float, default=0.002)
-    parser.add_argument("--sigma-max", type=float, default=80.0)
-    parser.add_argument("--rho", type=float, default=7.0)
-    parser.add_argument("--sigma-data", type=float, default=1.0)
-    parser.add_argument(
-        "--sampling-sigmas",
-        type=str,
-        default="",
-        help="Comma-separated descending sigmas. Empty uses --num-consistency-steps.",
-    )
-    parser.add_argument("--num-consistency-steps", type=int, default=1)
-    parser.add_argument(
-        "--weight-schedule",
-        type=str,
-        default="uniform",
-        choices=["uniform", "snr", "snr+1", "karras", "truncated-snr"],
-    )
-    norm_group = parser.add_mutually_exclusive_group()
-    norm_group.add_argument(
-        "--normalize-denoised",
-        dest="normalize_denoised",
-        action="store_true",
-        default=True,
-    )
-    norm_group.add_argument(
-        "--no-normalize-denoised",
-        dest="normalize_denoised",
-        action="store_false",
-    )
-    parser.add_argument(
-        "--head",
-        type=str,
-        default="target",
-        choices=["target", "student"],
-        help="Checkpoint head used for sampling; target is the EMA consistency head.",
-    )
+    parser.add_argument("--sample-omega", type=float, default=7.5)
+    parser.add_argument("--sample-t-min", type=float, default=0.4)
+    parser.add_argument("--sample-t-max", type=float, default=0.65)
+    parser.add_argument("--num-sampling-steps", type=int, default=1)
     parser.add_argument("--seed", type=int, default=99)
     parser.add_argument(
         "--mixed-precision", type=str, default="bf16", choices=["none", "bf16"]
