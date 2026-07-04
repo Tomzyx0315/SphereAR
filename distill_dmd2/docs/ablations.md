@@ -234,7 +234,7 @@ Behavior:
   is 8192 bytes. A 1,281,167-sample ImageNet-scale cache is about 9.8 GiB for
   latents and roughly 10-11 GiB including labels and metadata.
 
-### Distillation CFG
+### Teacher-Score CFG
 
 Flags:
 
@@ -245,10 +245,12 @@ Flags:
 --cfg-schedule constant
 ```
 
-This CFG is used inside the distillation loss path:
+This CFG follows the DMD2-main training semantics. It is used only inside the
+DMD loss path:
 
-- conditional/null score combination for the teacher and fake score heads
-- conditional/null student token prediction before VAE latent normalization
+- conditional/null score combination for the frozen teacher diffusion head
+- no CFG for the one-step student generator
+- no CFG for the trainable fake score head or its fake-score training loss
 
 Suggested comparisons:
 
@@ -256,7 +258,7 @@ Suggested comparisons:
 # Main baseline
 --cfg-scale 1.0
 
-# Guided distillation ablation
+# Guided teacher-score ablation
 --cfg-scale 4.5 --cfg-schedule linear
 --cfg-scale 4.5 --cfg-schedule constant
 ```
@@ -535,23 +537,9 @@ Logging behavior:
 
 ### Sampling CFG
 
-Flags:
-
-```bash
---cfg-scale 1.0
---cfg-scale 4.5
---cfg-schedule linear
---cfg-schedule constant
-```
-
-Suggested comparisons:
-
-```bash
---cfg-scale 1.0
---cfg-scale 2.0
---cfg-scale 4.5 --cfg-schedule linear
---cfg-scale 4.5 --cfg-schedule constant
-```
+DMD2-style student sampling does not use CFG. `distill_dmd2/sample_ddp.py`
+therefore has no sampling CFG flags; the autoregressive student is sampled with
+the conditional class path only.
 
 ### Sampling Throughput
 

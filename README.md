@@ -23,7 +23,7 @@ The generator objective is the weighted sum of:
 
 The fake score head is also initialized from the teacher diffusion head and is trained online on generated latents. The discriminator is trained on real ImageNet images with their dataset labels and decoded student samples with their sampled class labels. The same generated batch is reused for the student update, fake score update, and discriminator fake branch.
 
-Classifier-free guidance has two controls. `--teacher-sample-cfg-scale` controls the teacher samples used as clean prefixes in `teacher_forcing` mode and teacher-cache generation. `--cfg-scale` controls conditional/null score combination in the DMD loss and the student token prediction before latent normalization. The baseline cache uses guided teacher prefixes with `--teacher-sample-cfg-scale 4.6` and keeps distillation CFG at `--cfg-scale 1.0`.
+Classifier-free guidance has two controls. `--teacher-sample-cfg-scale` controls the teacher samples used as clean prefixes in `teacher_forcing` mode and teacher-cache generation. `--cfg-scale` follows DMD2-main semantics: it only controls conditional/null score combination for the frozen teacher score in the DMD loss. The one-step student and fake score head are trained and sampled without CFG. The baseline cache uses guided teacher prefixes with `--teacher-sample-cfg-scale 4.6` and keeps teacher-score CFG at `--cfg-scale 1.0`.
 
 `--token-sample-size` subsamples raster positions for the distribution matching and fake score losses. It also controls the sampled positions for `--gan-domain latent_token`; image and latent-grid GANs still use the full generated grid.
 
@@ -371,8 +371,6 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --latent-dim 16 \
   --per-proc-batch-size 32 \
   --num-fid-samples 50000 \
-  --cfg-scale 1.0 \
-  --cfg-schedule linear \
   --mixed-precision bf16 \
   --to-npz
 ```

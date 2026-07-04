@@ -88,15 +88,13 @@ def main(args):
         student_head=student_head,
         fake_score_head=student_head,
         discriminator=None,
-        cfg_scale=args.cfg_scale,
-        cfg_schedule=args.cfg_schedule,
     )
 
     model_string_name = args.model.replace("/", "-")
     ckpt_string_name = checkpoint_string(args.distill_ckpt)
     folder_name = (
         f"{model_string_name}-dmd2-{ckpt_string_name}-size-{args.image_size}-"
-        f"cfg-{args.cfg_scale}-{args.cfg_schedule}-seed-{args.seed}-"
+        f"seed-{args.seed}-"
         f"n-{args.num_fid_samples}"
     )
     if args.teacher_no_ema:
@@ -166,10 +164,6 @@ if __name__ == "__main__":
     parser.add_argument("--sample-name", type=str, default="")
     parser.add_argument("--per-proc-batch-size", type=int, default=32)
     parser.add_argument("--num-fid-samples", type=int, default=50000)
-    parser.add_argument("--cfg-scale", type=float, default=1.0)
-    parser.add_argument(
-        "--cfg-schedule", type=str, default="linear", choices=["linear", "constant"]
-    )
     parser.add_argument("--seed", type=int, default=99)
     parser.add_argument(
         "--mixed-precision", type=str, default="bf16", choices=["none", "bf16"]
