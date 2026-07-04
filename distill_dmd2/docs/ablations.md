@@ -30,10 +30,9 @@ The dataloader drops incomplete effective batches at the end of an epoch.
 The default distillation baseline is:
 
 ```bash
---prefix-mode teacher_cache
---teacher-cache-dir /path/to/teacher_cache
+--prefix-mode real
 --token-sample-size 256
---cfg-scale 1.0
+--cfg-scale 4.6
 --cfg-schedule linear
 --gan-domain image
 --disc-type resnet
@@ -141,10 +140,10 @@ Suggested comparisons:
 
 ```bash
 # Main baseline
---prefix-mode teacher_forcing
-
-# Clean real-prefix diagnostic
 --prefix-mode real
+
+# Teacher-forced prefix ablation
+--prefix-mode teacher_forcing
 
 # Noisy real-prefix diagnostic
 --prefix-mode real --prefix-noise-prob 0.25 --prefix-noise-t-min 0.8
@@ -174,8 +173,9 @@ Flags:
 ```
 
 These affect the teacher clean tokens used as prefixes in `teacher_forcing`
-mode and teacher cache generation. They are ignored by `--self-forcing`, because
-self-forcing prefixes come from the student autoregressive rollout.
+mode and teacher cache generation. They are unused by the default `real` prefix
+mode and ignored by `--self-forcing`, because self-forcing prefixes come from
+the student autoregressive rollout.
 
 Suggested comparisons:
 
@@ -240,12 +240,12 @@ Flags:
 
 ```bash
 --cfg-scale 1.0
---cfg-scale 4.5
+--cfg-scale 4.6
 --cfg-schedule linear
 --cfg-schedule constant
 ```
 
-This CFG follows the DMD2-main training semantics. It is used only inside the
+This CFG follows the DMD2-main placement semantics. It is used only inside the
 DMD loss path:
 
 - conditional/null score combination for the frozen teacher diffusion head
@@ -256,11 +256,13 @@ Suggested comparisons:
 
 ```bash
 # Main baseline
+--cfg-scale 4.6 --cfg-schedule linear
+
+# Unguided teacher-score diagnostic
 --cfg-scale 1.0
 
-# Guided teacher-score ablation
---cfg-scale 4.5 --cfg-schedule linear
---cfg-scale 4.5 --cfg-schedule constant
+# Constant-schedule teacher-score ablation
+--cfg-scale 4.6 --cfg-schedule constant
 ```
 
 ### Raster Position Sampling
@@ -605,10 +607,10 @@ loaded from the distillation checkpoint.
 Start from:
 
 ```bash
---prefix-mode teacher_cache
---teacher-cache-dir /path/to/teacher_cache
+--prefix-mode real
 --token-sample-size 256
---cfg-scale 1.0
+--cfg-scale 4.6
+--cfg-schedule linear
 --disc-type resnet
 --gan-weight 3e-3
 --dfake-gen-update-ratio 5
@@ -618,8 +620,8 @@ Then sweep one axis at a time:
 
 ```bash
 # Prefix mode
---prefix-mode teacher_forcing
 --prefix-mode real
+--prefix-mode teacher_forcing
 --prefix-mode teacher_cache --teacher-cache-dir /path/to/teacher_cache
 --prefix-mode teacher_forcing --self-forcing
 --prefix-mode teacher_forcing --self-forcing --no-self-forcing-detach-cache
@@ -643,9 +645,9 @@ Then sweep one axis at a time:
 --prefix-mode real --prefix-noise-schedule linear --prefix-noise-prob-start 0.05 --prefix-noise-prob 0.5 --prefix-noise-t-min 0.8
 
 # CFG
---teacher-sample-cfg-scale 1.0 --cfg-scale 1.0
---teacher-sample-cfg-scale 4.6 --cfg-scale 1.0
---teacher-sample-cfg-scale 4.6 --cfg-scale 4.5
+--cfg-scale 1.0
+--cfg-scale 4.6 --cfg-schedule linear
+--cfg-scale 4.6 --cfg-schedule constant
 
 # GAN strength
 --gan-domain image --gan-weight 3e-3

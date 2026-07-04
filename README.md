@@ -4,11 +4,11 @@ This repository adds a DMD2-style one-step distillation pipeline for the SphereA
 
 ## Algorithm
 
-The distillation pipeline trains a one-step student head on top of a frozen SphereAR teacher. The teacher provides the VAE, autoregressive trunk, class conditioning path, and pretrained diffusion head. The default prefix mode is teacher forcing: the teacher first samples a clean latent token sequence with its multi-step diffusion head, then the frozen AR trunk builds per-token conditions from the teacher clean prefix. The student maps one noise vector plus the current AR condition to one hyperspherical latent token.
+The distillation pipeline trains a one-step student head on top of a frozen SphereAR teacher. The teacher provides the VAE, autoregressive trunk, class conditioning path, and pretrained diffusion head. The default prefix mode is `real`: the current real batch is encoded by the frozen VAE, then the frozen AR trunk builds per-token conditions from the real-image latent prefixes. The student maps one noise vector plus the current AR condition to one hyperspherical latent token.
 
 The student head is initialized from the teacher diffusion head. For each generated latent token, the one-step prediction is normalized with the same VAE latent normalization used by SphereAR sampling. The generated latent grid is decoded by the frozen VAE for the GAN generator loss.
 
-The training code also supports `real` prefixes, which use VAE latents from the current real batch. `real` and `teacher_cache` prefixes can optionally add token-wise prefix noise before AR conditioning. Sampling uses the autoregressive student path.
+The training code also supports `teacher_forcing` prefixes, where the teacher first samples a clean latent token sequence with its multi-step diffusion head. `real` and `teacher_cache` prefixes can optionally add token-wise prefix noise before AR conditioning. Sampling uses the autoregressive student path.
 
 `teacher_cache` prefixes use offline-cached teacher clean latent grids. The AR
 conditions are still built online from those cached clean prefixes, but the
@@ -23,7 +23,7 @@ The generator objective is the weighted sum of:
 
 The fake score head is also initialized from the teacher diffusion head and is trained online on generated latents. The discriminator is trained on real ImageNet images with their dataset labels and decoded student samples with their sampled class labels. The same generated batch is reused for the student update, fake score update, and discriminator fake branch.
 
-Classifier-free guidance has two controls. `--teacher-sample-cfg-scale` controls the teacher samples used as clean prefixes in `teacher_forcing` mode and teacher-cache generation. `--cfg-scale` follows DMD2-main semantics: it only controls conditional/null score combination for the frozen teacher score in the DMD loss. The one-step student and fake score head are trained and sampled without CFG. The baseline cache uses guided teacher prefixes with `--teacher-sample-cfg-scale 4.6` and keeps teacher-score CFG at `--cfg-scale 1.0`.
+Classifier-free guidance has two controls. `--teacher-sample-cfg-scale` controls the teacher samples used as clean prefixes in `teacher_forcing` mode and teacher-cache generation; it is unused by the default `real` prefix mode. `--cfg-scale` follows DMD2-main placement semantics: it only controls conditional/null score combination for the frozen teacher score in the DMD loss. The one-step student and fake score head are trained and sampled without CFG. The recommended teacher-score CFG setting is `--cfg-scale 4.6 --cfg-schedule linear`.
 
 `--token-sample-size` subsamples raster positions for the distribution matching and fake score losses. It also controls the sampled positions for `--gan-domain latent_token`; image and latent-grid GANs still use the full generated grid.
 
@@ -104,7 +104,7 @@ export MODEL=SphereAR-B
 
 ## Teacher Prefix Cache
 
-Generate a teacher prefix cache before training with `--prefix-mode teacher_cache`:
+Optionally generate a teacher prefix cache before training with `--prefix-mode teacher_cache`:
 
 ```bash
 export TEACHER_CKPT=/path/to/SphereAR_B.pt
@@ -136,7 +136,6 @@ Single-node 8-GPU A100 baseline example:
 ```bash
 export DATA_PATH=/path/to/ILSVRC2012_img_train.tar
 export TEACHER_CKPT=/path/to/SphereAR_B.pt
-export TEACHER_CACHE=/path/to/cache/spherear_b_teacher_cfg4.6_steps100_n1281167
 export RESULT_DIR=/path/to/runs/spherear_b_dmd2
 export MODEL=SphereAR-B
 
@@ -157,10 +156,9 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --dm-weight 1.0 \
   --gan-weight 3e-3 \
   --dfake-gen-update-ratio 5 \
-  --prefix-mode teacher_cache \
-  --teacher-cache-dir $TEACHER_CACHE \
+  --prefix-mode real \
   --token-sample-size 256 \
-  --cfg-scale 1.0 \
+  --cfg-scale 4.6 \
   --cfg-schedule linear \
   --gan-domain image \
   --disc-type resnet \
@@ -180,7 +178,6 @@ Multi-node example:
 ```bash
 export DATA_PATH=/path/to/ILSVRC2012_img_train.tar
 export TEACHER_CKPT=/path/to/SphereAR_B.pt
-export TEACHER_CACHE=/path/to/cache/spherear_b_teacher_cfg4.6_steps100_n1281167
 export RESULT_DIR=/path/to/runs/spherear_b_dmd2
 export MODEL=SphereAR-B
 export WORKER_NUM=2
@@ -209,10 +206,9 @@ torchrun --nproc_per_node=8 \
   --dm-weight 1.0 \
   --gan-weight 3e-3 \
   --dfake-gen-update-ratio 5 \
-  --prefix-mode teacher_cache \
-  --teacher-cache-dir $TEACHER_CACHE \
+  --prefix-mode real \
   --token-sample-size 256 \
-  --cfg-scale 1.0 \
+  --cfg-scale 4.6 \
   --cfg-schedule linear \
   --gan-domain image \
   --disc-type resnet \
@@ -259,10 +255,9 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --dm-weight 1.0 \
   --gan-weight 3e-3 \
   --dfake-gen-update-ratio 5 \
-  --prefix-mode teacher_cache \
-  --teacher-cache-dir $TEACHER_CACHE \
+  --prefix-mode real \
   --token-sample-size 256 \
-  --cfg-scale 1.0 \
+  --cfg-scale 4.6 \
   --cfg-schedule linear \
   --gan-domain image \
   --disc-type resnet \
@@ -345,7 +340,8 @@ Useful training options:
 --token-sample-size -1
 --teacher-sample-cfg-scale 1.0
 --cfg-scale 1.0
---cfg-scale 4.5
+--cfg-scale 4.6
+--cfg-schedule linear
 ```
 
 ## Sampling

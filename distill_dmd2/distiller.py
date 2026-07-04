@@ -347,7 +347,7 @@ class SphereARDMD2Distiller:
         self,
         class_id,
         requires_grad,
-        prefix_mode="teacher_forcing",
+        prefix_mode="real",
         real_latents=None,
         teacher_sample_steps=100,
         teacher_cfg_scale=1.0,

@@ -1096,7 +1096,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--prefix-mode",
         type=str,
-        default="teacher_forcing",
+        default="real",
         choices=["teacher_forcing", "real", "teacher_cache"],
     )
     parser.add_argument("--teacher-cache-dir", type=str, default="")
