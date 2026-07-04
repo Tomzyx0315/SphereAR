@@ -80,8 +80,6 @@ def main(args):
     assert torch.cuda.is_available(), "DDP sampling requires CUDA."
     if args.num_sampling_steps < 1:
         raise ValueError("--num-sampling-steps must be >= 1.")
-    if not (0.0 <= args.sample_t_min < args.sample_t_max <= 1.0):
-        raise ValueError("--sample-t-min/max must satisfy 0 <= min < max <= 1.")
 
     dist.init_process_group("nccl")
     rank = dist.get_rank()
@@ -102,9 +100,6 @@ def main(args):
     trainer = SphereARMeanFlowTrainer(
         model=model,
         meanflow_head=meanflow_head,
-        sample_omega=args.sample_omega,
-        sample_t_min=args.sample_t_min,
-        sample_t_max=args.sample_t_max,
     )
     trainer.eval()
 
@@ -112,7 +107,6 @@ def main(args):
     ckpt_string_name = checkpoint_string(args.imf_ckpt)
     folder_name = (
         f"{model_string_name}-imf-{ckpt_string_name}-size-{args.image_size}-"
-        f"omega-{args.sample_omega}-interval-{args.sample_t_min}-{args.sample_t_max}-"
         f"steps-{args.num_sampling_steps}-seed-{args.seed}-n-{args.num_fid_samples}"
     )
     folder_name += "-ema" if used_ema else "-online"
@@ -131,8 +125,6 @@ def main(args):
         print(f"Saving .png samples at {sample_folder_dir}")
         print(
             f"iMF sampling: steps={args.num_sampling_steps}, "
-            f"omega={args.sample_omega}, "
-            f"interval=[{args.sample_t_min}, {args.sample_t_max}], "
             f"weights={'EMA' if used_ema else 'online'}"
         )
     dist.barrier()
@@ -198,9 +190,6 @@ if __name__ == "__main__":
     parser.add_argument("--sample-name", type=str, default="")
     parser.add_argument("--per-proc-batch-size", type=int, default=32)
     parser.add_argument("--num-fid-samples", type=int, default=50000)
-    parser.add_argument("--sample-omega", type=float, default=7.5)
-    parser.add_argument("--sample-t-min", type=float, default=0.4)
-    parser.add_argument("--sample-t-max", type=float, default=0.65)
     parser.add_argument("--num-sampling-steps", type=int, default=1)
     parser.add_argument("--seed", type=int, default=99)
     parser.add_argument(

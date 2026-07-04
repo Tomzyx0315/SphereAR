@@ -20,24 +20,24 @@ z_t = (1 - t) x0 + t eps
 v_t = eps - x0
 ```
 
-iMF samples a guidance scale `omega` and a guidance interval `[t_min, t_max]`.
-These values are embedded as model conditions. The target velocity `v_g` is
-formed with the auxiliary v head, classifier-free guidance, and the sampled
-interval. The loss is
+The first simple setting fixes the distilled CFG target with training
+hyperparameters `cfg_omega`, `cfg_t_min`, and `cfg_t_max`. These values are not
+model inputs; they only define the guided teacher velocity used as the training
+target. The loss is
 
 ```text
-V = u_theta(z_t, h, omega, t_min, t_max)
-    + h stopgrad(d/dt u_theta(z_t, h, omega, t_min, t_max))
+V = u_theta(z_t, h)
+    + h stopgrad(d/dt u_theta(z_t, h))
 h = t - r
 
 loss = adaptive_mse(V, stopgrad(v_g))
-     + adaptive_mse(v_theta(z_t, h, omega, t_min, t_max), stopgrad(v_g))
+     + adaptive_mse(v_theta(z_t, h), stopgrad(v_g))
 ```
 
 Sampling starts from Gaussian latent noise at each AR position and applies
 
 ```text
-z_r = z_t - (t - r) u_theta(z_t, t - r, omega, t_min, t_max)
+z_r = z_t - (t - r) u_theta(z_t, t - r)
 ```
 
 For one-step sampling, `t=1` and `r=0`.
@@ -74,18 +74,15 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --beta2 0.95 \
   --ema 0.9999 \
   --token-sample-size 256 \
-  --time-sampler logit-normal \
   --time-logit-mean -0.4 \
   --time-logit-std 1.0 \
   --data-proportion 0.5 \
-  --cfg-omega-max 8.0 \
-  --cfg-beta 1.0 \
+  --cfg-omega 8.0 \
+  --cfg-t-min 0.4 \
+  --cfg-t-max 0.65 \
   --class-dropout-prob 0.1 \
   --norm-p 1.0 \
   --norm-eps 0.01 \
-  --sample-omega 7.5 \
-  --sample-t-min 0.4 \
-  --sample-t-max 0.65 \
   --mixed-precision bf16 \
   --log-every 100 \
   --ckpt-every 1000 \
@@ -95,10 +92,10 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
 ```
 
 The defaults follow the iMF JAX config: logit-normal time distribution
-`P_mean=-0.4`, `P_std=1.0`, `data_proportion=0.5`, `cfg_beta=1.0`,
+`P_mean=-0.4`, `P_std=1.0`, `data_proportion=0.5`,
 `class_dropout_prob=0.1`, adaptive weighting `norm_p=1.0`, `norm_eps=0.01`,
-AdamW `lr=1e-4`, `weight_decay=0`, `beta2=0.95`, EMA `0.9999`, and sampling
-`omega=7.5`, interval `[0.4, 0.65]`.
+AdamW `lr=1e-4`, `weight_decay=0`, `beta2=0.95`, EMA `0.9999`, and fixed
+distilled CFG target `omega=8.0`, interval `[0.4, 0.65]`.
 
 Resume:
 
@@ -122,18 +119,15 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --beta2 0.95 \
   --ema 0.9999 \
   --token-sample-size 256 \
-  --time-sampler logit-normal \
   --time-logit-mean -0.4 \
   --time-logit-std 1.0 \
   --data-proportion 0.5 \
-  --cfg-omega-max 8.0 \
-  --cfg-beta 1.0 \
+  --cfg-omega 8.0 \
+  --cfg-t-min 0.4 \
+  --cfg-t-max 0.65 \
   --class-dropout-prob 0.1 \
   --norm-p 1.0 \
   --norm-eps 0.01 \
-  --sample-omega 7.5 \
-  --sample-t-min 0.4 \
-  --sample-t-max 0.65 \
   --mixed-precision bf16 \
   --log-every 100 \
   --ckpt-every 1000 \
@@ -157,9 +151,6 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --patch-size 16 \
   --latent-dim 16 \
   --num-sampling-steps 1 \
-  --sample-omega 7.5 \
-  --sample-t-min 0.4 \
-  --sample-t-max 0.65 \
   --per-proc-batch-size 32 \
   --num-fid-samples 50000 \
   --to-npz

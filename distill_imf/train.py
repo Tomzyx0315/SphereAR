@@ -330,18 +330,15 @@ def build_trainer(args, device, logger):
         meanflow_head=meanflow_head,
         t_min=args.imf_t_min,
         t_max=args.imf_t_max,
-        time_sampler=args.time_sampler,
         time_logit_mean=args.time_logit_mean,
         time_logit_std=args.time_logit_std,
         data_proportion=args.data_proportion,
-        cfg_omega_max=args.cfg_omega_max,
-        cfg_beta=args.cfg_beta,
+        cfg_omega=args.cfg_omega,
+        cfg_t_min=args.cfg_t_min,
+        cfg_t_max=args.cfg_t_max,
         class_dropout_prob=args.class_dropout_prob,
         norm_p=args.norm_p,
         norm_eps=args.norm_eps,
-        sample_omega=args.sample_omega,
-        sample_t_min=args.sample_t_min,
-        sample_t_max=args.sample_t_max,
     ).to(device)
     freeze_unused_modules(trainer.model)
     return trainer
@@ -370,8 +367,10 @@ def main(args):
         raise ValueError("--imf-t-min/max must satisfy 0 <= min < max <= 1.")
     if not (0.0 <= args.data_proportion <= 1.0):
         raise ValueError("--data-proportion must be in [0, 1].")
-    if args.cfg_omega_max < 1.0:
-        raise ValueError("--cfg-omega-max must be >= 1.")
+    if args.cfg_omega < 1.0:
+        raise ValueError("--cfg-omega must be >= 1.")
+    if not (0.0 <= args.cfg_t_min < args.cfg_t_max <= 1.0):
+        raise ValueError("--cfg-t-min/max must satisfy 0 <= min < max <= 1.")
     if args.grad_accum_steps < 1:
         raise ValueError("--grad-accum-steps must be >= 1.")
     if args.global_batch_size % (dist.get_world_size() * args.grad_accum_steps) != 0:
@@ -632,25 +631,17 @@ if __name__ == "__main__":
     parser.add_argument("--max-grad-norm", type=float, default=0.0)
     parser.add_argument("--ema", type=float, default=0.9999)
     parser.add_argument("--token-sample-size", type=int, default=-1)
-    parser.add_argument(
-        "--time-sampler",
-        type=str,
-        default="logit-normal",
-        choices=["uniform", "logit-normal"],
-    )
     parser.add_argument("--time-logit-mean", type=float, default=-0.4)
     parser.add_argument("--time-logit-std", type=float, default=1.0)
     parser.add_argument("--imf-t-min", type=float, default=0.0)
     parser.add_argument("--imf-t-max", type=float, default=1.0)
     parser.add_argument("--data-proportion", type=float, default=0.5)
-    parser.add_argument("--cfg-omega-max", type=float, default=8.0)
-    parser.add_argument("--cfg-beta", type=float, default=1.0)
+    parser.add_argument("--cfg-omega", type=float, default=8.0)
+    parser.add_argument("--cfg-t-min", type=float, default=0.4)
+    parser.add_argument("--cfg-t-max", type=float, default=0.65)
     parser.add_argument("--class-dropout-prob", type=float, default=0.1)
     parser.add_argument("--norm-p", type=float, default=1.0)
     parser.add_argument("--norm-eps", type=float, default=0.01)
-    parser.add_argument("--sample-omega", type=float, default=7.5)
-    parser.add_argument("--sample-t-min", type=float, default=0.4)
-    parser.add_argument("--sample-t-max", type=float, default=0.65)
     parser.add_argument("--num-sampling-steps", type=int, default=1)
     parser.add_argument("--log-every", type=int, default=100)
     parser.add_argument("--ckpt-every", type=int, default=1000)
