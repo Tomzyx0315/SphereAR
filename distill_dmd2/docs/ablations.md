@@ -36,7 +36,7 @@ The default distillation baseline is:
 --cfg-schedule linear
 --gan-domain image
 --disc-type resnet
---gan-loss hinge
+--gan-loss non-saturating
 --dfake-gen-update-ratio 5
 --dm-weight 1.0
 --gan-weight 3e-3
@@ -126,10 +126,11 @@ Modes:
   last token. Selected tokens use
   `t * clean + (1 - t) * noise`, with `t` sampled uniformly from
   `[--prefix-noise-t-min, --prefix-noise-t-max]`.
-- `--self-forcing`: second-stage mode used with `--prefix-mode teacher_forcing`.
-  The student rolls out tokens autoregressively, position `i` is conditioned on
-  generated tokens `< i`, and the AR backbone is trained together with the
-  one-step head. The VAE and teacher diffusion head remain frozen.
+- `--self-forcing`: second-stage mode where the student rolls out tokens
+  autoregressively, position `i` is conditioned on generated tokens `< i`, and
+  the AR backbone is trained together with the one-step head. The VAE and
+  teacher diffusion head remain frozen. `--self-forcing` overrides
+  `--prefix-mode`.
 - `--self-forcing` detaches previous generated tokens and previous KV cache
   entries by default. The generated prefix values are still student samples,
   but gradients are truncated across AR history.
@@ -155,10 +156,10 @@ Suggested comparisons:
 --prefix-mode teacher_cache --teacher-cache-dir /path/to/teacher_cache
 
 # On-policy prefix second stage
---prefix-mode teacher_forcing --self-forcing
+--self-forcing
 
 # Full-history-gradient on-policy prefix second stage
---prefix-mode teacher_forcing --self-forcing --no-self-forcing-detach-cache
+--self-forcing --no-self-forcing-detach-cache
 ```
 
 ### Teacher Prefix Sampling
@@ -348,6 +349,7 @@ Flags:
 --disc-dim 64
 --gan-loss hinge
 --gan-loss non-saturating
+--diffusion-gan
 ```
 
 GAN domains:
@@ -370,15 +372,24 @@ Discriminator choices for `--gan-domain image`:
 `latent_grid` and `latent_token` use their own projection discriminators and
 ignore `--disc-type`.
 
+`--diffusion-gan` is only supported for `latent_grid` and `latent_token`. It
+adds SphereAR flow corruption before discriminator evaluation:
+`noisy = t * latent + (1 - t) * noise`, with continuous flow time
+`t = sigmoid(N(0, 1))`. The latent projection discriminator is conditioned on
+the sampled `t`, mirroring DMD2-main's timestep-conditioned diffusion-GAN
+classifier while using SphereAR's own flow noising distribution.
+
 Suggested comparisons:
 
 ```bash
---gan-domain image --disc-type resnet --gan-loss hinge
---gan-domain latent_grid --gan-loss hinge
---gan-domain latent_token --token-sample-size 64 --gan-loss hinge
+--gan-domain image --disc-type resnet --gan-loss non-saturating
+--gan-domain latent_grid --gan-loss non-saturating
+--gan-domain latent_grid --diffusion-gan --gan-loss non-saturating
+--gan-domain latent_token --token-sample-size 64 --gan-loss non-saturating
+--gan-domain latent_token --token-sample-size 64 --diffusion-gan --gan-loss non-saturating
 --gan-domain none --gan-weight 0
---disc-type resnet --gan-loss hinge
 --disc-type resnet --gan-loss non-saturating
+--disc-type resnet --gan-loss hinge
 --disc-type resnet --disc-dim 32
 --disc-type resnet --disc-dim 64
 --disc-type resnet --disc-dim 128
@@ -516,10 +527,11 @@ Resume and initialization behavior:
 - `--resume /path/to/last.pt` fully resumes the same training stage.
 - Full resume restores model weights, optimizer states, `epoch`, and `step`.
 - `--resume` requires the checkpoint stage to match the current CLI stage:
-  teacher-forcing resumes teacher-forcing, and self-forcing resumes self-forcing.
+  non-self-forcing resumes non-self-forcing, and self-forcing resumes
+  self-forcing.
 - `--init-from /path/to/last.pt` loads distillation model weights only and starts
   a fresh run from epoch 0 and step 0.
-- Use `--init-from` when starting self-forcing from a teacher-forcing stage-1
+- Use `--init-from` when starting self-forcing from a non-self-forcing stage-1
   checkpoint.
 - `--resume` and `--init-from` are mutually exclusive.
 - When resuming inside an epoch, the dataloader skips the already consumed
@@ -623,8 +635,8 @@ Then sweep one axis at a time:
 --prefix-mode real
 --prefix-mode teacher_forcing
 --prefix-mode teacher_cache --teacher-cache-dir /path/to/teacher_cache
---prefix-mode teacher_forcing --self-forcing
---prefix-mode teacher_forcing --self-forcing --no-self-forcing-detach-cache
+--self-forcing
+--self-forcing --no-self-forcing-detach-cache
 
 # Token positions
 --token-sample-size 32
@@ -652,7 +664,9 @@ Then sweep one axis at a time:
 # GAN strength
 --gan-domain image --gan-weight 3e-3
 --gan-domain latent_grid --gan-weight 3e-3
+--gan-domain latent_grid --diffusion-gan --gan-weight 3e-3
 --gan-domain latent_token --token-sample-size 64 --gan-weight 3e-3
+--gan-domain latent_token --token-sample-size 64 --diffusion-gan --gan-weight 3e-3
 --gan-weight 1e-3
 --gan-weight 3e-3
 --gan-weight 1e-2

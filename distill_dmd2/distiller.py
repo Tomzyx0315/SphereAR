@@ -19,7 +19,7 @@ class SphereARDMD2Distiller:
         discriminator,
         cfg_scale=1.0,
         cfg_schedule="linear",
-        gan_loss_type="hinge",
+        gan_loss_type="non-saturating",
         dm_eps=1e-6,
     ):
         self.teacher = teacher
@@ -180,9 +180,9 @@ class SphereARDMD2Distiller:
         return torch.cat(latents, dim=1)[:act_bsz]
 
     @torch.no_grad()
-    def teacher_forced_conditions(self, class_id, teacher_latents):
+    def teacher_forced_conditions(self, class_id, teacher_latents, teacher_score_cfg=True):
         teacher = self.teacher
-        cfg_mult = self.teacher_score_cfg_mult
+        cfg_mult = self.teacher_score_cfg_mult if teacher_score_cfg else 1
         if cfg_mult == 2:
             cond_null = torch.ones_like(class_id) * teacher.num_classes
             class_for_ar = torch.cat([class_id, cond_null], dim=0)
@@ -227,6 +227,7 @@ class SphereARDMD2Distiller:
         teacher_sample_steps,
         teacher_cfg_scale=1.0,
         teacher_cfg_schedule="linear",
+        teacher_score_cfg=True,
     ):
         teacher_latents = self.sample_teacher_latents(
             class_id,
@@ -234,7 +235,9 @@ class SphereARDMD2Distiller:
             cfg_scale=teacher_cfg_scale,
             cfg_schedule=teacher_cfg_schedule,
         )
-        conds = self.teacher_forced_conditions(class_id, teacher_latents)
+        conds = self.teacher_forced_conditions(
+            class_id, teacher_latents, teacher_score_cfg=teacher_score_cfg
+        )
         latents = self._generate_from_conditions(class_id, conds, requires_grad)
         return latents, conds
 
@@ -248,6 +251,7 @@ class SphereARDMD2Distiller:
         prefix_noise_t_max=1.0,
         prefix_noise_prob_start=0.0,
         prefix_noise_schedule="constant",
+        teacher_score_cfg=True,
     ):
         if real_latents is None:
             raise ValueError("real prefix mode requires real_latents.")
@@ -259,7 +263,9 @@ class SphereARDMD2Distiller:
             prob_start=prefix_noise_prob_start,
             schedule=prefix_noise_schedule,
         )
-        conds = self.teacher_forced_conditions(class_id, prefix_latents)
+        conds = self.teacher_forced_conditions(
+            class_id, prefix_latents, teacher_score_cfg=teacher_score_cfg
+        )
         latents = self._generate_from_conditions(class_id, conds, requires_grad)
         return latents, conds
 
@@ -354,6 +360,7 @@ class SphereARDMD2Distiller:
         teacher_cfg_schedule="linear",
         self_forcing=False,
         self_forcing_detach_cache=False,
+        teacher_score_cfg=True,
         prefix_noise_prob=0.0,
         prefix_noise_t_min=0.8,
         prefix_noise_t_max=1.0,
@@ -361,12 +368,11 @@ class SphereARDMD2Distiller:
         prefix_noise_schedule="constant",
     ):
         if self_forcing:
-            if prefix_mode != "teacher_forcing":
-                raise ValueError("self-forcing is only supported with teacher_forcing.")
             return self.generate_latents_self_forcing(
                 class_id,
                 requires_grad=requires_grad,
                 detach_cache=self_forcing_detach_cache,
+                teacher_score_cfg=teacher_score_cfg,
             )
         if prefix_mode == "teacher_forcing":
             return self.generate_latents_teacher_forcing(
@@ -375,12 +381,14 @@ class SphereARDMD2Distiller:
                 teacher_sample_steps=teacher_sample_steps,
                 teacher_cfg_scale=teacher_cfg_scale,
                 teacher_cfg_schedule=teacher_cfg_schedule,
+                teacher_score_cfg=teacher_score_cfg,
             )
         if prefix_mode == "real":
             return self.generate_latents_real_prefix(
                 class_id,
                 real_latents=real_latents,
                 requires_grad=requires_grad,
+                teacher_score_cfg=teacher_score_cfg,
                 prefix_noise_prob=prefix_noise_prob,
                 prefix_noise_t_min=prefix_noise_t_min,
                 prefix_noise_t_max=prefix_noise_t_max,
@@ -392,6 +400,7 @@ class SphereARDMD2Distiller:
                 class_id,
                 real_latents=real_latents,
                 requires_grad=requires_grad,
+                teacher_score_cfg=teacher_score_cfg,
                 prefix_noise_prob=prefix_noise_prob,
                 prefix_noise_t_min=prefix_noise_t_min,
                 prefix_noise_t_max=prefix_noise_t_max,

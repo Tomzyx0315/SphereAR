@@ -19,7 +19,7 @@ Self-forcing is available as a second-stage training mode with `--self-forcing`.
 The generator objective is the weighted sum of:
 
 - Distribution matching loss: generated latents are noised at a random timestep, then scored by the frozen teacher diffusion head and a trainable fake score head. Their predicted clean-latent gap defines the DMD gradient surrogate used to update the one-step student.
-- GAN generator loss: generated samples are evaluated by a class-conditional discriminator. The default domain is decoded images; `--gan-domain latent_grid`, `--gan-domain latent_token`, and `--gan-domain none` are available ablations.
+- GAN generator loss: generated samples are evaluated by a class-conditional discriminator. The default domain is decoded images; `--gan-domain latent_grid`, `--gan-domain latent_token`, and `--gan-domain none` are available ablations. Latent GAN domains can enable DMD2-style diffusion-GAN input noising with `--diffusion-gan`.
 
 The fake score head is also initialized from the teacher diffusion head and is trained online on generated latents. The discriminator is trained on real ImageNet images with their dataset labels and decoded student samples with their sampled class labels. The same generated batch is reused for the student update, fake score update, and discriminator fake branch.
 
@@ -163,7 +163,7 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --gan-domain image \
   --disc-type resnet \
   --disc-dim 64 \
-  --gan-loss hinge \
+  --gan-loss non-saturating \
   --log-every 50 \
   --ckpt-every 1000 \
   --preview-every 1000 \
@@ -213,7 +213,7 @@ torchrun --nproc_per_node=8 \
   --gan-domain image \
   --disc-type resnet \
   --disc-dim 64 \
-  --gan-loss hinge \
+  --gan-loss non-saturating \
   --log-every 50 \
   --ckpt-every 1000 \
   --preview-every 1000 \
@@ -262,7 +262,7 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --gan-domain image \
   --disc-type resnet \
   --disc-dim 64 \
-  --gan-loss hinge \
+  --gan-loss non-saturating \
   --log-every 50 \
   --ckpt-every 1000 \
   --preview-every 1000 \
@@ -296,19 +296,19 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --global-batch-size 512 \
   --grad-accum-steps 4 \
   --student-lr 5e-7 \
-  --fake-score-lr 1e-6 \
-  --disc-lr 1e-6 \
+  --fake-score-lr 5e-7 \
+  --disc-lr 5e-7 \
   --dm-weight 1.0 \
   --gan-weight 3e-3 \
   --dfake-gen-update-ratio 5 \
-  --prefix-mode teacher_forcing \
   --self-forcing \
   --token-sample-size 256 \
-  --cfg-scale 1.0 \
+  --cfg-scale 4.6 \
+  --cfg-schedule linear \
   --gan-domain image \
   --disc-type resnet \
   --disc-dim 64 \
-  --gan-loss hinge \
+  --gan-loss non-saturating \
   --log-every 50 \
   --ckpt-every 1000 \
   --preview-every 1000 \
@@ -336,6 +336,7 @@ Useful training options:
 --gan-domain latent_grid
 --gan-domain latent_token
 --gan-domain none
+--diffusion-gan
 --token-sample-size 64
 --token-sample-size -1
 --teacher-sample-cfg-scale 1.0
