@@ -37,6 +37,16 @@ from distill_imf.distiller import SphereARMeanFlowTrainer, unwrap_model
 from distill_imf.heads import MeanFlowHead
 
 
+AR_BACKBONE_MODULES = (
+    "cls_embedding",
+    "proj_in",
+    "emb_norm",
+    "layers",
+    "norm",
+    "pos_for_diff",
+)
+
+
 def init_distributed_mode(args):
     args.rank = int(os.environ["RANK"])
     args.world_size = int(os.environ["WORLD_SIZE"])
@@ -121,7 +131,51 @@ def freeze_unused_modules(model):
         requires_grad(model.head, False)
 
 
-def create_optimizer(model, weight_decay, learning_rate, betas, logger):
+def ar_backbone_named_parameters(model):
+    for module_name in AR_BACKBONE_MODULES:
+        module = getattr(model, module_name)
+        for name, param in module.named_parameters():
+            yield f"model.{module_name}.{name}", param
+
+
+def meanflow_named_parameters(trainer):
+    for name, param in trainer.meanflow_head.named_parameters():
+        yield f"meanflow_head.{name}", param
+
+
+def validate_trainable_partition(trainer, named_param_groups):
+    trainable = {
+        id(param): name
+        for name, param in trainer.named_parameters()
+        if param.requires_grad
+    }
+    covered = {}
+    duplicate = []
+    for group_name, named_params in named_param_groups.items():
+        for name, param in named_params:
+            if not param.requires_grad:
+                continue
+            param_id = id(param)
+            if param_id in covered:
+                duplicate.append((name, group_name, covered[param_id][0]))
+            covered[param_id] = (group_name, name)
+    missing = [name for param_id, name in trainable.items() if param_id not in covered]
+    if duplicate:
+        details = ", ".join(
+            f"{name} in {group_name} and {previous_group}"
+            for name, group_name, previous_group in duplicate[:8]
+        )
+        raise ValueError(f"Optimizer parameter groups overlap: {details}")
+    if missing:
+        details = ", ".join(missing[:8])
+        raise ValueError(f"Trainable parameters are not assigned to an optimizer: {details}")
+
+
+def count_parameters(params):
+    return sum(param.numel() for param in params if param.requires_grad)
+
+
+def create_optimizer(named_params, weight_decay, learning_rate, betas, logger, label):
     def is_decay_param(name, param, no_decay_keys):
         for key in no_decay_keys:
             if key in name:
@@ -130,10 +184,10 @@ def create_optimizer(model, weight_decay, learning_rate, betas, logger):
             return False
         return True
 
-    param_dict = {name: p for name, p in model.named_parameters() if p.requires_grad}
-    no_decay_keys = (
-        model.non_decay_keys() if hasattr(model, "non_decay_keys") else []
-    )
+    param_dict = {name: p for name, p in named_params if p.requires_grad}
+    if not param_dict:
+        raise ValueError(f"No trainable parameters found for {label} optimizer.")
+    no_decay_keys = ["model.proj_in", "model.cls_embedding"]
     decay_params = [
         p for name, p in param_dict.items() if is_decay_param(name, p, no_decay_keys)
     ]
@@ -142,16 +196,17 @@ def create_optimizer(model, weight_decay, learning_rate, betas, logger):
         for name, p in param_dict.items()
         if not is_decay_param(name, p, no_decay_keys)
     ]
-    optim_groups = [
-        {"params": decay_params, "weight_decay": weight_decay},
-        {"params": nodecay_params, "weight_decay": 0.0},
-    ]
+    optim_groups = []
+    if decay_params:
+        optim_groups.append({"params": decay_params, "weight_decay": weight_decay})
+    if nodecay_params:
+        optim_groups.append({"params": nodecay_params, "weight_decay": 0.0})
     logger.info(
-        f"num decayed parameter tensors: {len(decay_params)}, "
+        f"{label}: num decayed parameter tensors: {len(decay_params)}, "
         f"with {sum(p.numel() for p in decay_params):,} parameters"
     )
     logger.info(
-        f"num non-decayed parameter tensors: {len(nodecay_params)}, "
+        f"{label}: num non-decayed parameter tensors: {len(nodecay_params)}, "
         f"with {sum(p.numel() for p in nodecay_params):,} parameters"
     )
     fused_available = "fused" in inspect.signature(torch.optim.AdamW).parameters
@@ -159,21 +214,57 @@ def create_optimizer(model, weight_decay, learning_rate, betas, logger):
     optimizer = torch.optim.AdamW(
         optim_groups, lr=learning_rate, betas=betas, **extra_args
     )
-    logger.info(f"using fused AdamW: {fused_available}")
+    logger.info(f"{label}: using fused AdamW: {fused_available}")
     return optimizer
 
 
-def adjust_learning_rate(args, cur_steps, optimizer):
+def adjust_learning_rate(args, cur_steps, optimizer, base_lr):
     warmup_steps = args.warmup_steps
     if warmup_steps <= 0 and args.warmup_epochs > 0:
         warmup_steps = int(args.warmup_epochs * args.steps_per_epoch)
     if warmup_steps > 0 and cur_steps < warmup_steps:
-        lr = args.lr * float(cur_steps) / float(warmup_steps)
+        lr = base_lr * float(cur_steps) / float(warmup_steps)
     else:
-        lr = args.lr
+        lr = base_lr
     for param_group in optimizer.param_groups:
         param_group["lr"] = lr
     return lr
+
+
+def compute_grad_norm(parameters, device):
+    total = torch.zeros((), device=device)
+    for param in parameters:
+        if param.grad is None:
+            continue
+        param_norm = param.grad.detach().float().norm(2)
+        total = total + param_norm.pow(2)
+    return total.sqrt()
+
+
+def tensor_rms(value):
+    return value.detach().float().pow(2).mean().sqrt()
+
+
+def selected_meanflow_param_stats(trainer):
+    head = trainer.meanflow_head
+    params = {
+        "imf_u_final_weight": head.net.final_layer.linear.weight,
+        "imf_u_final_bias": head.net.final_layer.linear.bias,
+        "imf_v_final_weight": head.v_final_layer.linear.weight,
+        "imf_v_final_bias": head.v_final_layer.linear.bias,
+        "imf_u_adaln_weight": head.net.final_layer.ada_ln_modulation.weight,
+        "imf_v_adaln_weight": head.v_final_layer.ada_ln_modulation.weight,
+    }
+    stats = {}
+    for name, param in params.items():
+        stats[f"{name}_param_rms"] = tensor_rms(param)
+        if param.grad is None:
+            stats[f"{name}_grad_rms"] = param.new_zeros(())
+            stats[f"{name}_has_grad"] = param.new_zeros(())
+        else:
+            stats[f"{name}_grad_rms"] = tensor_rms(param.grad)
+            stats[f"{name}_has_grad"] = param.new_ones(())
+    return stats
 
 
 def sample_position_indices(seq_len, sample_size, device):
@@ -248,13 +339,23 @@ def save_preview_samples(args, trainer, step, device, ptdtype, logger):
         trainer.model.vae.eval()
 
 
-def save_checkpoint(args, epoch, step, trainer, ema_trainer, optimizer, logger):
+def save_checkpoint(
+    args,
+    epoch,
+    step,
+    trainer,
+    ema_trainer,
+    optimizer_meanflow,
+    optimizer_ar,
+    logger,
+):
     os.makedirs(args.results_dir, exist_ok=True)
     raw_trainer = get_orig_model(trainer)
     checkpoint = {
         "model": raw_trainer.model.state_dict(),
         "meanflow_head": raw_trainer.meanflow_head.state_dict(),
-        "optimizer": optimizer.state_dict(),
+        "optimizer_meanflow": optimizer_meanflow.state_dict(),
+        "optimizer_ar": optimizer_ar.state_dict(),
         "epoch": epoch,
         "step": step,
         "args": args,
@@ -272,10 +373,14 @@ def save_checkpoint(args, epoch, step, trainer, ema_trainer, optimizer, logger):
     logger.info(f"Saved iMF checkpoint to {path}")
 
 
-def load_resume(args, trainer, ema_trainer, optimizer, logger):
+def load_resume(args, trainer, ema_trainer, optimizer_meanflow, optimizer_ar, logger):
     if not args.resume:
         return 0, 0
     checkpoint = torch.load(args.resume, map_location="cpu", weights_only=False)
+    required = ("optimizer_meanflow", "optimizer_ar", "epoch", "step")
+    for key in required:
+        if key not in checkpoint:
+            raise KeyError(f"--resume checkpoint {args.resume} is missing {key}.")
     raw_trainer = get_orig_model(trainer)
     raw_trainer.model.load_state_dict(checkpoint["model"], strict=True)
     raw_trainer.meanflow_head.load_state_dict(
@@ -288,7 +393,8 @@ def load_resume(args, trainer, ema_trainer, optimizer, logger):
         )
         ema_trainer.model.load_state_dict(ema_model_state, strict=True)
         ema_trainer.meanflow_head.load_state_dict(ema_head_state, strict=True)
-    optimizer.load_state_dict(checkpoint["optimizer"])
+    optimizer_meanflow.load_state_dict(checkpoint["optimizer_meanflow"])
+    optimizer_ar.load_state_dict(checkpoint["optimizer_ar"])
     logger.info(f"Resumed iMF training from {args.resume}.")
     return checkpoint["epoch"], checkpoint["step"]
 
@@ -325,6 +431,7 @@ def build_trainer(args, device, logger):
     freeze_unused_modules(model)
 
     meanflow_head = MeanFlowHead(model.head).to(device)
+    requires_grad(meanflow_head, True)
     trainer = SphereARMeanFlowTrainer(
         model=model,
         meanflow_head=meanflow_head,
@@ -373,6 +480,12 @@ def main(args):
         raise ValueError("--cfg-t-min/max must satisfy 0 <= min < max <= 1.")
     if args.grad_accum_steps < 1:
         raise ValueError("--grad-accum-steps must be >= 1.")
+    if args.meanflow_lr < 0.0:
+        raise ValueError("--meanflow-lr must be non-negative.")
+    if args.ar_lr < 0.0:
+        raise ValueError("--ar-lr must be non-negative.")
+    if args.ar_update_ratio < 1:
+        raise ValueError("--ar-update-ratio must be >= 1.")
     if args.global_batch_size % (dist.get_world_size() * args.grad_accum_steps) != 0:
         raise ValueError(
             "--global-batch-size must be divisible by world_size * grad_accum_steps."
@@ -380,17 +493,44 @@ def main(args):
 
     trainer = build_trainer(args, device, logger)
     logger.info(trainer)
+    meanflow_named_params = list(meanflow_named_parameters(trainer))
+    ar_named_params = list(ar_backbone_named_parameters(trainer.model))
+    validate_trainable_partition(
+        trainer,
+        {
+            "meanflow": meanflow_named_params,
+            "ar_backbone": ar_named_params,
+        },
+    )
+    meanflow_params = [param for _name, param in meanflow_named_params]
+    ar_params = [param for _name, param in ar_named_params]
     trainable_params = sum(p.numel() for p in trainer.parameters() if p.requires_grad)
     total_params = sum(p.numel() for p in trainer.parameters())
     logger.info(f"Trainable Parameters: {trainable_params:,}")
     logger.info(f"Total Trainer Parameters: {total_params:,}")
+    logger.info(
+        "iMF TTUR: "
+        f"meanflow_lr={args.meanflow_lr}, ar_lr={args.ar_lr}, "
+        f"ar_update_ratio={args.ar_update_ratio}"
+    )
+    logger.info(f"Trainable MeanFlow head params: {count_parameters(meanflow_params):,}")
+    logger.info(f"Trainable AR backbone params: {count_parameters(ar_params):,}")
 
-    optimizer = create_optimizer(
-        trainer,
+    optimizer_meanflow = create_optimizer(
+        meanflow_named_params,
         args.weight_decay,
-        args.lr,
+        args.meanflow_lr,
         (args.beta1, args.beta2),
         logger,
+        "meanflow",
+    )
+    optimizer_ar = create_optimizer(
+        ar_named_params,
+        args.weight_decay,
+        args.ar_lr,
+        (args.beta1, args.beta2),
+        logger,
+        "ar_backbone",
     )
 
     ema_trainer = None
@@ -403,7 +543,14 @@ def main(args):
             f"{sum(p.numel() for p in ema_trainer.parameters()):,}"
         )
 
-    start_epoch, train_steps = load_resume(args, trainer, ema_trainer, optimizer, logger)
+    start_epoch, train_steps = load_resume(
+        args,
+        trainer,
+        ema_trainer,
+        optimizer_meanflow,
+        optimizer_ar,
+        logger,
+    )
     if not args.resume and ema_trainer is not None:
         update_ema(ema_trainer, trainer, decay=0.0)
 
@@ -493,7 +640,9 @@ def main(args):
             trainer.train()
             raw_trainer = get_orig_model(trainer)
             raw_trainer.model.vae.eval()
-            optimizer.zero_grad(set_to_none=True)
+            optimizer_meanflow.zero_grad(set_to_none=True)
+            optimizer_ar.zero_grad(set_to_none=True)
+            do_ar_update = train_steps % args.ar_update_ratio == 0
             step_logs = {}
             accum_scale = 1.0 / args.grad_accum_steps
 
@@ -520,24 +669,47 @@ def main(args):
                             value = value.detach().float().item()
                         step_logs[key] = step_logs.get(key, 0.0) + float(value)
 
+            meanflow_grad_norm = compute_grad_norm(meanflow_params, device)
+            ar_grad_norm = compute_grad_norm(ar_params, device)
+            grad_norm = (meanflow_grad_norm.pow(2) + ar_grad_norm.pow(2)).sqrt()
             if args.max_grad_norm > 0:
-                grad_norm = torch.nn.utils.clip_grad_norm_(
-                    trainer.parameters(), args.max_grad_norm
+                torch.nn.utils.clip_grad_norm_(
+                    meanflow_params, args.max_grad_norm
                 )
-            else:
-                grad_norm = torch.tensor(0.0, device=device)
-            cur_lr = adjust_learning_rate(args, train_steps, optimizer)
-            optimizer.step()
+                if do_ar_update:
+                    torch.nn.utils.clip_grad_norm_(ar_params, args.max_grad_norm)
+            cur_meanflow_lr = adjust_learning_rate(
+                args,
+                train_steps,
+                optimizer_meanflow,
+                args.meanflow_lr,
+            )
+            cur_ar_lr = adjust_learning_rate(
+                args,
+                train_steps,
+                optimizer_ar,
+                args.ar_lr,
+            )
+            logs = {
+                key: value / args.grad_accum_steps
+                for key, value in step_logs.items()
+            }
+            logs.update(selected_meanflow_param_stats(get_orig_model(trainer)))
+            logs["lr_meanflow"] = cur_meanflow_lr
+            logs["lr_ar"] = cur_ar_lr
+            logs["lr_ar_effective"] = cur_ar_lr if do_ar_update else 0.0
+            logs["ar_update"] = float(do_ar_update)
+            logs["grad_norm"] = grad_norm.detach().float().item()
+            logs["grad_meanflow_norm"] = meanflow_grad_norm.detach().float().item()
+            logs["grad_ar_backbone_norm"] = ar_grad_norm.detach().float().item()
+            optimizer_meanflow.step()
+            if do_ar_update:
+                optimizer_ar.step()
 
             if ema_trainer is not None:
                 update_ema(ema_trainer, get_orig_model(trainer), decay=args.ema)
                 ema_trainer.model.vae.eval()
 
-            logs = {
-                key: value / args.grad_accum_steps for key, value in step_logs.items()
-            }
-            logs["lr"] = cur_lr
-            logs["grad_norm"] = grad_norm.detach().float().item()
             update_running(running, running_counts, logs)
             log_count += 1
             train_steps += 1
@@ -570,7 +742,8 @@ def main(args):
                     train_steps,
                     trainer,
                     ema_trainer,
-                    optimizer,
+                    optimizer_meanflow,
+                    optimizer_ar,
                     logger,
                 )
 
@@ -591,7 +764,8 @@ def main(args):
                 train_steps,
                 trainer,
                 ema_trainer,
-                optimizer,
+                optimizer_meanflow,
+                optimizer_ar,
                 logger,
             )
         dist.barrier()
@@ -622,7 +796,9 @@ if __name__ == "__main__":
     parser.add_argument("--grad-accum-steps", type=int, default=1)
     parser.add_argument("--global-seed", type=int, default=42)
     parser.add_argument("--num-workers", type=int, default=16)
-    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--meanflow-lr", type=float, default=1e-4)
+    parser.add_argument("--ar-lr", type=float, default=1e-5)
+    parser.add_argument("--ar-update-ratio", type=int, default=5)
     parser.add_argument("--warmup-epochs", type=int, default=10)
     parser.add_argument("--warmup-steps", type=int, default=0)
     parser.add_argument("--weight-decay", type=float, default=0.0)

@@ -68,7 +68,9 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --latent-dim 16 \
   --global-batch-size 512 \
   --grad-accum-steps 4 \
-  --lr 1e-4 \
+  --meanflow-lr 1e-4 \
+  --ar-lr 1e-5 \
+  --ar-update-ratio 5 \
   --warmup-epochs 10 \
   --weight-decay 0.0 \
   --beta2 0.95 \
@@ -94,8 +96,9 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
 The defaults follow the iMF JAX config: logit-normal time distribution
 `P_mean=-0.4`, `P_std=1.0`, `data_proportion=0.5`,
 `class_dropout_prob=0.1`, adaptive weighting `norm_p=1.0`, `norm_eps=0.01`,
-AdamW `lr=1e-4`, `weight_decay=0`, `beta2=0.95`, EMA `0.9999`, and fixed
-distilled CFG target `omega=8.0`, interval `[0.4, 0.65]`.
+AdamW `meanflow_lr=1e-4`, `ar_lr=1e-5`, AR update ratio `5`,
+`weight_decay=0`, `beta2=0.95`, EMA `0.9999`, and fixed distilled CFG target
+`omega=8.0`, interval `[0.4, 0.65]`.
 
 Resume:
 
@@ -113,7 +116,9 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --latent-dim 16 \
   --global-batch-size 1024 \
   --grad-accum-steps 1 \
-  --lr 1e-4 \
+  --meanflow-lr 1e-4 \
+  --ar-lr 1e-5 \
+  --ar-update-ratio 5 \
   --warmup-epochs 10 \
   --weight-decay 0.0 \
   --beta2 0.95 \

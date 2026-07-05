@@ -19,6 +19,10 @@ def adaptive_weight(loss, norm_p=1.0, norm_eps=0.01):
     return loss / weight.detach()
 
 
+def tensor_rms(value):
+    return value.float().pow(2).mean().sqrt().detach()
+
+
 class SphereARMeanFlowTrainer(nn.Module):
     """Improved MeanFlow training on SphereAR latent tokens."""
 
@@ -223,23 +227,14 @@ class SphereARMeanFlowTrainer(nn.Module):
                 z_arg,
                 t_arg - r_arg,
                 cond_for_u,
-                mode="u",
+                mode="both",
             )
 
-        # Keep the loss-carrying u/v outputs on a regular autograd path. The
-        # JVP is only used for the stop-gradient derivative term in the iMF
-        # target, so it should not build a reverse-mode graph through params.
-        with torch.no_grad():
-            _, dudt = torch.func.jvp(
-                fn,
-                (z_t, t, r),
-                (v_c.detach(), torch.ones_like(t), torch.zeros_like(r)),
-            )
-        u, v_for_loss = self.meanflow_head(
-            z_t,
-            h,
-            cond_for_u,
-            mode="both",
+        u, dudt, v_for_loss = torch.func.jvp(
+            fn,
+            (z_t, t, r),
+            (v_c.detach(), torch.ones_like(t), torch.zeros_like(r)),
+            has_aux=True,
         )
         compound_u = u + h.view(-1, 1) * dudt.detach()
 
@@ -247,9 +242,9 @@ class SphereARMeanFlowTrainer(nn.Module):
         loss_v_per_token = squared_sum(v_for_loss, v_g).view(bsz, num_pos)
         loss_u_raw = loss_u_per_token.sum(dim=1)
         loss_v_raw = loss_v_per_token.sum(dim=1)
-        loss_values = adaptive_weight(
-            loss_u_raw, self.norm_p, self.norm_eps
-        ) + adaptive_weight(loss_v_raw, self.norm_p, self.norm_eps)
+        loss_u_adaptive = adaptive_weight(loss_u_raw, self.norm_p, self.norm_eps)
+        loss_v_adaptive = adaptive_weight(loss_v_raw, self.norm_p, self.norm_eps)
+        loss_values = loss_u_adaptive + loss_v_adaptive
         loss = loss_values.mean()
         if self.training:
             loss = loss + self._ddp_zero_anchor(loss)
@@ -264,6 +259,32 @@ class SphereARMeanFlowTrainer(nn.Module):
             "imf_class_dropout_frac": drop_mask.float().mean().detach(),
             "imf_loss_u": (compound_u.float() - v_g.float()).pow(2).mean().detach(),
             "imf_loss_v": (v_for_loss.float() - v_g.float()).pow(2).mean().detach(),
+            "imf_loss_u_raw": loss_u_raw.mean().detach(),
+            "imf_loss_v_raw": loss_v_raw.mean().detach(),
+            "imf_loss_u_adaptive": loss_u_adaptive.mean().detach(),
+            "imf_loss_v_adaptive": loss_v_adaptive.mean().detach(),
+            "imf_u_rms": tensor_rms(u),
+            "imf_compound_u_rms": tensor_rms(compound_u),
+            "imf_v_rms": tensor_rms(v_for_loss),
+            "imf_vg_rms": tensor_rms(v_g),
+            "imf_vt_rms": tensor_rms(v_t),
+            "imf_vc_rms": tensor_rms(v_c),
+            "imf_vu_rms": tensor_rms(v_u),
+            "imf_cfg_delta_rms": tensor_rms(cfg_delta),
+            "imf_dudt_rms": tensor_rms(dudt),
+            "imf_cond_delta_rms": tensor_rms(cond - uncond),
+            "imf_u_final_weight_rms": tensor_rms(
+                self.meanflow_head.net.final_layer.linear.weight
+            ),
+            "imf_v_final_weight_rms": tensor_rms(
+                self.meanflow_head.v_final_layer.linear.weight
+            ),
+            "imf_u_final_bias_rms": tensor_rms(
+                self.meanflow_head.net.final_layer.linear.bias
+            ),
+            "imf_v_final_bias_rms": tensor_rms(
+                self.meanflow_head.v_final_layer.linear.bias
+            ),
             "imf_num_positions": torch.tensor(float(num_pos), device=x0.device),
         }
         return loss, logs
