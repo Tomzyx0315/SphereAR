@@ -125,6 +125,7 @@ def main(args):
         print(f"Saving .png samples at {sample_folder_dir}")
         print(
             f"iMF sampling: steps={args.num_sampling_steps}, "
+            f"cfg_scale={args.cfg_scale}, "
             f"weights={'EMA' if used_ema else 'online'}"
         )
     dist.barrier()
@@ -151,7 +152,9 @@ def main(args):
         )
         with context:
             latents = trainer.generate_latents_autoregressive(
-                class_id, num_steps=args.num_sampling_steps
+                class_id,
+                num_steps=args.num_sampling_steps,
+                cfg_scale=args.cfg_scale,
             )
             samples = trainer.decode_latents(latents)
         samples = (
@@ -191,6 +194,7 @@ if __name__ == "__main__":
     parser.add_argument("--per-proc-batch-size", type=int, default=32)
     parser.add_argument("--num-fid-samples", type=int, default=50000)
     parser.add_argument("--num-sampling-steps", type=int, default=1)
+    parser.add_argument("--cfg-scale", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=99)
     parser.add_argument(
         "--mixed-precision", type=str, default="bf16", choices=["none", "bf16"]

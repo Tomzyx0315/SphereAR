@@ -315,7 +315,9 @@ def save_preview_samples(args, trainer, step, device, ptdtype, logger):
                 )
                 with autocast_context(ptdtype):
                     latents = trainer.generate_latents_autoregressive(
-                        class_id, num_steps=args.num_sampling_steps
+                        class_id,
+                        num_steps=args.preview_steps,
+                        cfg_scale=args.preview_cfg,
                     )
                     samples = trainer.decode_latents(latents)
                 samples = (
@@ -476,7 +478,7 @@ def main(args):
         raise ValueError("--data-proportion must be in [0, 1].")
     if args.cfg_omega < 1.0:
         raise ValueError("--cfg-omega must be >= 1.")
-    if not (0.0 <= args.cfg_t_min < args.cfg_t_max <= 1.0):
+    if args.cfg_omega > 1.0 and not (0.0 <= args.cfg_t_min < args.cfg_t_max <= 1.0):
         raise ValueError("--cfg-t-min/max must satisfy 0 <= min < max <= 1.")
     if args.grad_accum_steps < 1:
         raise ValueError("--grad-accum-steps must be >= 1.")
@@ -659,8 +661,16 @@ def main(args):
                         device,
                     )
                     with autocast_context(ptdtype):
+                        ema_head = (
+                            ema_trainer.meanflow_head
+                            if ema_trainer is not None
+                            else None
+                        )
                         loss, loss_logs = trainer(
-                            images, classes, position_indices=position_indices
+                            images,
+                            classes,
+                            position_indices=position_indices,
+                            ema_head=ema_head,
                         )
                     (loss * accum_scale).backward()
                     micro_logs = {"imf_loss": loss.detach(), **loss_logs}
@@ -819,6 +829,7 @@ if __name__ == "__main__":
     parser.add_argument("--norm-p", type=float, default=1.0)
     parser.add_argument("--norm-eps", type=float, default=0.01)
     parser.add_argument("--num-sampling-steps", type=int, default=1)
+    parser.add_argument("--preview-steps", type=int, default=4)
     parser.add_argument("--log-every", type=int, default=100)
     parser.add_argument("--ckpt-every", type=int, default=1000)
     parser.add_argument("--keep-freq", type=int, default=20)
@@ -827,6 +838,7 @@ if __name__ == "__main__":
     parser.add_argument("--preview-batch-size", type=int, default=8)
     parser.add_argument("--preview-dir", type=str, default="")
     parser.add_argument("--preview-seed", type=int, default=1234)
+    parser.add_argument("--preview-cfg", type=float, default=1.0)
     parser.add_argument(
         "--mixed-precision", type=str, default="bf16", choices=["none", "bf16"]
     )

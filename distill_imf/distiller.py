@@ -2,6 +2,7 @@ from functools import partial
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 
@@ -153,7 +154,9 @@ class SphereARMeanFlowTrainer(nn.Module):
                 anchor = anchor + param.reshape(-1)[0].float() * 0.0
         return anchor
 
-    def meanflow_loss(self, class_id, clean_latents, position_indices=None):
+    def meanflow_loss(
+        self, class_id, clean_latents, position_indices=None, ema_head=None
+    ):
         bsz, seq_len, latent_dim = clean_latents.shape
         if position_indices is None:
             positions = torch.arange(seq_len, device=clean_latents.device)
@@ -184,29 +187,37 @@ class SphereARMeanFlowTrainer(nn.Module):
 
         zero_h = torch.zeros_like(t)
 
-        with torch.no_grad():
-            v_c = self.meanflow_head(
-                z_t,
-                zero_h,
-                cond,
-                mode="v",
-            )
-            v_u = self.meanflow_head(
-                z_t,
-                zero_h,
-                uncond,
-                mode="v",
-            )
-        cfg_delta_fm = v_c - v_u
-        coef = (1.0 - 1.0 / omega).view(-1, 1)
-        v_g_fm = v_t + coef * cfg_delta_fm
+        no_cfg = self.cfg_omega == 1.0
+        if no_cfg:
+            v_c = v_t
+            v_u = v_t
+            v_g = v_t.clone()
+            cfg_delta = torch.zeros_like(v_t)
+        else:
+            target_head = ema_head if ema_head is not None else self.meanflow_head
+            with torch.no_grad():
+                v_c = target_head(
+                    z_t,
+                    zero_h,
+                    cond,
+                    mode="v",
+                )
+                v_u = target_head(
+                    z_t,
+                    zero_h,
+                    uncond,
+                    mode="v",
+                )
+            cfg_delta_fm = v_c - v_u
+            coef = (1.0 - 1.0 / omega).view(-1, 1)
+            v_g_fm = v_t + coef * cfg_delta_fm
 
-        in_interval = (t >= cfg_t_min) & (t <= cfg_t_max)
-        interval_omega = torch.where(in_interval, omega, torch.ones_like(omega))
-        cfg_delta = v_c - v_u
-        interval_coef = (1.0 - 1.0 / interval_omega).view(-1, 1)
-        v_g = v_t + interval_coef * cfg_delta
-        v_g = torch.where(fm_mask.bool().view(-1, 1), v_g_fm, v_g)
+            in_interval = (t >= cfg_t_min) & (t <= cfg_t_max)
+            interval_omega = torch.where(in_interval, omega, torch.ones_like(omega))
+            cfg_delta = v_c - v_u
+            interval_coef = (1.0 - 1.0 / interval_omega).view(-1, 1)
+            v_g = v_t + interval_coef * cfg_delta
+            v_g = torch.where(fm_mask.bool().view(-1, 1), v_g_fm, v_g)
 
         if self.class_dropout_prob > 0.0:
             num_drop = (
@@ -289,23 +300,35 @@ class SphereARMeanFlowTrainer(nn.Module):
         }
         return loss, logs
 
-    def forward(self, images, class_id, position_indices=None):
+    def forward(self, images, class_id, position_indices=None, ema_head=None):
         clean_latents = self.encode_real_latents(images)
-        return self.meanflow_loss(class_id, clean_latents, position_indices)
+        return self.meanflow_loss(
+            class_id, clean_latents, position_indices, ema_head=ema_head
+        )
 
     @torch.no_grad()
-    def generate_latents_autoregressive(self, class_id, num_steps=1):
+    def generate_latents_autoregressive(self, class_id, num_steps=1, cfg_scale=1.0):
         if num_steps < 1:
             raise ValueError(f"num_steps must be >= 1, got {num_steps}")
         model = self.model
         head = unwrap_model(self.meanflow_head)
 
         bsz = class_id.shape[0]
-        act_bsz = class_id.shape[0]
-        model.enable_kv_cache(bsz)
-        class_tokens = model.cls_embedding(class_id).view(
-            bsz, model.cls_token_num, -1
-        )
+        use_cfg = cfg_scale != 1.0
+
+        if use_cfg:
+            null_class = torch.full_like(class_id, model.num_classes)
+            ar_class = torch.cat([class_id, null_class], dim=0)
+            model.enable_kv_cache(bsz * 2)
+            class_tokens = model.cls_embedding(ar_class).view(
+                bsz * 2, model.cls_token_num, -1
+            )
+        else:
+            model.enable_kv_cache(bsz)
+            class_tokens = model.cls_embedding(class_id).view(
+                bsz, model.cls_token_num, -1
+            )
+
         t_steps = torch.linspace(
             1.0,
             0.0,
@@ -320,17 +343,27 @@ class SphereARMeanFlowTrainer(nn.Module):
             if pos == 0:
                 x = model.forward_model(class_tokens, 0, model.cls_token_num)
             else:
-                ar_token = model.proj_in(last_pred)
+                ar_input = model.proj_in(last_pred)
+                if use_cfg:
+                    ar_input = ar_input.repeat(2, 1, 1)
                 x = model.forward_model(
-                    ar_token,
+                    ar_input,
                     pos + model.cls_token_num - 1,
                     pos + model.cls_token_num,
                 )
-            cond = x[:, -1:, :] + model.pos_for_diff.weight[pos : pos + 1, :]
-            cond = cond.view(-1, cond.shape[-1])
+
+            pos_embed = model.pos_for_diff.weight[pos : pos + 1, :]
+            if use_cfg:
+                full_cond = x[:, -1:, :] + pos_embed
+                full_cond = full_cond.view(-1, full_cond.shape[-1])
+                cond = full_cond[:bsz]
+                uncond = full_cond[bsz:]
+            else:
+                cond = x[:, -1:, :] + pos_embed
+                cond = cond.view(-1, cond.shape[-1])
 
             z = torch.randn(
-                act_bsz,
+                bsz,
                 model.latent_dim,
                 device=class_id.device,
                 dtype=cond.dtype,
@@ -339,20 +372,22 @@ class SphereARMeanFlowTrainer(nn.Module):
                 t = t_steps[step_idx]
                 r = t_steps[step_idx + 1]
                 h = torch.full(
-                    (act_bsz,),
+                    (bsz,),
                     float(t.item() - r.item()),
                     device=class_id.device,
                     dtype=torch.float32,
                 )
-                u = head(
-                    z,
-                    h,
-                    cond,
-                    mode="u",
-                )
+                if use_cfg:
+                    u_cond = head(z, h, cond, mode="u")
+                    u_uncond = head(z, h, uncond, mode="u")
+                    u = u_uncond + cfg_scale * (u_cond - u_uncond)
+                else:
+                    u = head(z, h, cond, mode="u")
                 z = z - h.view(-1, 1).to(dtype=z.dtype) * u
+                z = F.normalize(z.float(), dim=-1) * (model.latent_dim**0.5)
+                z = z.to(dtype=cond.dtype)
 
-            pred = model.vae.normalize(z.view(act_bsz, 1, -1))
+            pred = model.vae.normalize(z.view(bsz, 1, -1))
             latents.append(pred)
             last_pred = pred
 

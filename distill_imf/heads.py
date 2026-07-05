@@ -89,9 +89,10 @@ class MeanFlowHead(nn.Module):
         )
         self._initialize_tail(self.u_tail)
         self._initialize_tail(self.v_tail)
-        self._initialize_tail_ada_ln(self.u_tail_ada_ln_blocks, gate_init=0.01)
-        self._initialize_tail_ada_ln(self.v_tail_ada_ln_blocks, gate_init=0.01)
+        self._initialize_tail_ada_ln(self.u_tail_ada_ln_blocks, gate_init=0.1)
+        self._initialize_tail_ada_ln(self.v_tail_ada_ln_blocks, gate_init=0.1)
         self.v_final_layer = FinalLayer(base_net.model_channels, self.ch_target)
+        self._initialize_final_layer(self.net.final_layer)
         self._initialize_final_layer(self.v_final_layer)
         self.requires_grad_(True)
 
@@ -133,7 +134,7 @@ class MeanFlowHead(nn.Module):
     def _initialize_final_layer(final_layer):
         nn.init.constant_(final_layer.ada_ln_modulation.weight, 0)
         nn.init.constant_(final_layer.ada_ln_modulation.bias, 0)
-        nn.init.constant_(final_layer.linear.weight, 0)
+        nn.init.normal_(final_layer.linear.weight, std=0.02)
         nn.init.constant_(final_layer.linear.bias, 0)
 
     def _trunk_modulation(self, y, block_idx):

@@ -23,7 +23,11 @@ v_t = eps - x0
 The first simple setting fixes the distilled CFG target with training
 hyperparameters `cfg_omega`, `cfg_t_min`, and `cfg_t_max`. These values are not
 model inputs; they only define the guided teacher velocity used as the training
-target. The loss is
+target. When `cfg_omega > 1`, the EMA MeanFlow head computes the conditional and
+unconditional velocities `v_c`, `v_u` for target construction and JVP tangent,
+providing a stable target despite online model updates. When `cfg_omega = 1`,
+CFG is disabled and the computation is skipped entirely — `v_g = v_t` and the
+JVP tangent uses the ground-truth velocity directly. The loss is
 
 ```text
 V = u_theta(z_t, h)
@@ -68,9 +72,9 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --latent-dim 16 \
   --global-batch-size 512 \
   --grad-accum-steps 4 \
-  --meanflow-lr 1e-4 \
-  --ar-lr 1e-5 \
-  --ar-update-ratio 5 \
+  --meanflow-lr 1e-3 \
+  --ar-lr 2e-4 \
+  --ar-update-ratio 4 \
   --warmup-epochs 10 \
   --weight-decay 0.0 \
   --beta2 0.95 \
@@ -79,9 +83,7 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --time-logit-mean -0.4 \
   --time-logit-std 1.0 \
   --data-proportion 0.5 \
-  --cfg-omega 8.0 \
-  --cfg-t-min 0.4 \
-  --cfg-t-max 0.65 \
+  --cfg-omega 1.0 \
   --class-dropout-prob 0.1 \
   --norm-p 1.0 \
   --norm-eps 0.01 \
@@ -90,15 +92,19 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --ckpt-every 1000 \
   --preview-every 1000 \
   --preview-num 16 \
-  --preview-batch-size 8
+  --preview-batch-size 8 \
+  --preview-steps 4 \
+  --preview-cfg 4.6
 ```
 
 The defaults follow the iMF JAX config: logit-normal time distribution
 `P_mean=-0.4`, `P_std=1.0`, `data_proportion=0.5`,
 `class_dropout_prob=0.1`, adaptive weighting `norm_p=1.0`, `norm_eps=0.01`,
-AdamW `meanflow_lr=1e-4`, `ar_lr=1e-5`, AR update ratio `5`,
-`weight_decay=0`, `beta2=0.95`, EMA `0.9999`, and fixed distilled CFG target
-`omega=8.0`, interval `[0.4, 0.65]`.
+AdamW `meanflow_lr=1e-3`, `ar_lr=2e-4`, AR update ratio `4`,
+`weight_decay=0`, `beta2=0.95`, EMA `0.9999`. Training uses pure flow matching
+(`cfg_omega=1.0`) without CFG distillation; classifier-free guidance is applied
+at inference time via `--preview-cfg` / `--cfg-scale`. The EMA model is used as
+the teacher for target velocity computation when `cfg_omega > 1`.
 
 Resume:
 
@@ -116,9 +122,9 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --latent-dim 16 \
   --global-batch-size 1024 \
   --grad-accum-steps 1 \
-  --meanflow-lr 1e-4 \
-  --ar-lr 1e-5 \
-  --ar-update-ratio 5 \
+  --meanflow-lr 1e-3 \
+  --ar-lr 2e-4 \
+  --ar-update-ratio 4 \
   --warmup-epochs 10 \
   --weight-decay 0.0 \
   --beta2 0.95 \
@@ -127,9 +133,7 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --time-logit-mean -0.4 \
   --time-logit-std 1.0 \
   --data-proportion 0.5 \
-  --cfg-omega 8.0 \
-  --cfg-t-min 0.4 \
-  --cfg-t-max 0.65 \
+  --cfg-omega 1.0 \
   --class-dropout-prob 0.1 \
   --norm-p 1.0 \
   --norm-eps 0.01 \
@@ -138,7 +142,8 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --ckpt-every 1000 \
   --preview-every 1000 \
   --preview-num 16 \
-  --preview-batch-size 8
+  --preview-batch-size 8 \
+  --preview-cfg 4.6
 ```
 
 Training writes `last.pt`, rotates the previous checkpoint to `prev.pt`, keeps
@@ -156,9 +161,13 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --patch-size 16 \
   --latent-dim 16 \
   --num-sampling-steps 1 \
+  --cfg-scale 4.6 \
   --per-proc-batch-size 32 \
   --num-fid-samples 50000 \
   --to-npz
 ```
 
 Sampling uses EMA weights by default. Add `--no-ema` to sample online weights.
+Inference-time CFG (`--cfg-scale`) linearly extrapolates between conditional and
+unconditional velocity predictions, then projects back to the sphere after each
+ODE step. Set `--cfg-scale 1.0` to disable.
