@@ -350,6 +350,7 @@ def save_checkpoint(
     optimizer_meanflow,
     optimizer_ar,
     logger,
+    teacher_trainer=None,
 ):
     os.makedirs(args.results_dir, exist_ok=True)
     raw_trainer = get_orig_model(trainer)
@@ -365,6 +366,11 @@ def save_checkpoint(
     if ema_trainer is not None:
         checkpoint["ema_model"] = ema_trainer.model.state_dict()
         checkpoint["ema_meanflow_head"] = ema_trainer.meanflow_head.state_dict()
+    if teacher_trainer is not None and teacher_trainer is not ema_trainer:
+        checkpoint["teacher_model"] = teacher_trainer.model.state_dict()
+        checkpoint["teacher_meanflow_head"] = (
+            teacher_trainer.meanflow_head.state_dict()
+        )
     path = os.path.join(args.results_dir, "last.pt")
     previous_path = os.path.join(args.results_dir, "prev.pt")
     if os.path.exists(path):
@@ -375,7 +381,10 @@ def save_checkpoint(
     logger.info(f"Saved iMF checkpoint to {path}")
 
 
-def load_resume(args, trainer, ema_trainer, optimizer_meanflow, optimizer_ar, logger):
+def load_resume(
+    args, trainer, ema_trainer, optimizer_meanflow, optimizer_ar, logger,
+    teacher_trainer=None,
+):
     if not args.resume:
         return 0, 0
     checkpoint = torch.load(args.resume, map_location="cpu", weights_only=False)
@@ -395,6 +404,15 @@ def load_resume(args, trainer, ema_trainer, optimizer_meanflow, optimizer_ar, lo
         )
         ema_trainer.model.load_state_dict(ema_model_state, strict=True)
         ema_trainer.meanflow_head.load_state_dict(ema_head_state, strict=True)
+    if teacher_trainer is not None and teacher_trainer is not ema_trainer:
+        teacher_model_state = checkpoint.get("teacher_model", checkpoint["model"])
+        teacher_head_state = checkpoint.get(
+            "teacher_meanflow_head", checkpoint["meanflow_head"]
+        )
+        teacher_trainer.model.load_state_dict(teacher_model_state, strict=True)
+        teacher_trainer.meanflow_head.load_state_dict(
+            teacher_head_state, strict=True
+        )
     optimizer_meanflow.load_state_dict(checkpoint["optimizer_meanflow"])
     optimizer_ar.load_state_dict(checkpoint["optimizer_ar"])
     logger.info(f"Resumed iMF training from {args.resume}.")
@@ -488,6 +506,20 @@ def main(args):
         raise ValueError("--ar-lr must be non-negative.")
     if args.ar_update_ratio < 1:
         raise ValueError("--ar-update-ratio must be >= 1.")
+    if args.teacher_ema_backbone:
+        # The teacher only enters the loss through the CFG target (v_c - v_u).
+        # Without CFG the target is v_g = noise - x0 (exact, model-free), so the
+        # flag would be a silent no-op. It is orthogonal to TTUR (which stabilizes
+        # the online backbone's update cadence) and composes with any update ratio.
+        if args.cfg_omega <= 1.0:
+            raise ValueError(
+                "--teacher-ema-backbone requires --cfg-omega > 1 (no targets otherwise)."
+            )
+        if not (args.ema > 0 or args.teacher_ema > 0):
+            raise ValueError(
+                "--teacher-ema-backbone needs an EMA teacher: "
+                "set --ema > 0 or --teacher-ema > 0."
+            )
     if args.global_batch_size % (dist.get_world_size() * args.grad_accum_steps) != 0:
         raise ValueError(
             "--global-batch-size must be divisible by world_size * grad_accum_steps."
@@ -541,9 +573,31 @@ def main(args):
         requires_grad(ema_trainer, False)
         ema_trainer.eval()
         logger.info(
-            "EMA Parameters: "
-            f"{sum(p.numel() for p in ema_trainer.parameters()):,}"
+            "Deployment EMA parameters: "
+            f"{sum(p.numel() for p in ema_trainer.parameters()):,} "
+            f"(decay={args.ema})"
         )
+
+    # Target-teacher EMA: only needed when CFG distillation is on (cfg_omega > 1).
+    # Reuse the deployment EMA unless a dedicated decay is requested.
+    teacher_trainer = None
+    if args.cfg_omega > 1.0:
+        if args.teacher_ema > 0:
+            teacher_trainer = deepcopy(trainer).to(device)
+            requires_grad(teacher_trainer, False)
+            teacher_trainer.eval()
+            logger.info(
+                "Teacher EMA parameters: "
+                f"{sum(p.numel() for p in teacher_trainer.parameters()):,} "
+                f"(dedicated, decay={args.teacher_ema})"
+            )
+        elif ema_trainer is not None:
+            teacher_trainer = ema_trainer
+            logger.info(
+                f"Teacher EMA: reusing deployment EMA (decay={args.ema})."
+            )
+        else:
+            logger.info("Teacher EMA: none; targets use the online head.")
 
     start_epoch, train_steps = load_resume(
         args,
@@ -552,9 +606,13 @@ def main(args):
         optimizer_meanflow,
         optimizer_ar,
         logger,
+        teacher_trainer=teacher_trainer,
     )
-    if not args.resume and ema_trainer is not None:
-        update_ema(ema_trainer, trainer, decay=0.0)
+    if not args.resume:
+        if ema_trainer is not None:
+            update_ema(ema_trainer, trainer, decay=0.0)
+        if teacher_trainer is not None and teacher_trainer is not ema_trainer:
+            update_ema(teacher_trainer, trainer, decay=0.0)
 
     if args.compile_model:
         logger.info("compiling iMF trainer... (may take several minutes)")
@@ -662,8 +720,13 @@ def main(args):
                     )
                     with autocast_context(ptdtype):
                         ema_head = (
-                            ema_trainer.meanflow_head
-                            if ema_trainer is not None
+                            teacher_trainer.meanflow_head
+                            if teacher_trainer is not None
+                            else None
+                        )
+                        teacher = (
+                            teacher_trainer
+                            if args.teacher_ema_backbone
                             else None
                         )
                         loss, loss_logs = trainer(
@@ -671,6 +734,7 @@ def main(args):
                             classes,
                             position_indices=position_indices,
                             ema_head=ema_head,
+                            teacher=teacher,
                         )
                     (loss * accum_scale).backward()
                     micro_logs = {"imf_loss": loss.detach(), **loss_logs}
@@ -719,6 +783,11 @@ def main(args):
             if ema_trainer is not None:
                 update_ema(ema_trainer, get_orig_model(trainer), decay=args.ema)
                 ema_trainer.model.vae.eval()
+            if teacher_trainer is not None and teacher_trainer is not ema_trainer:
+                update_ema(
+                    teacher_trainer, get_orig_model(trainer), decay=args.teacher_ema
+                )
+                teacher_trainer.model.vae.eval()
 
             update_running(running, running_counts, logs)
             log_count += 1
@@ -755,6 +824,7 @@ def main(args):
                     optimizer_meanflow,
                     optimizer_ar,
                     logger,
+                    teacher_trainer=teacher_trainer,
                 )
 
             if args.preview_every > 0 and train_steps % args.preview_every == 0:
@@ -777,6 +847,7 @@ def main(args):
                 optimizer_meanflow,
                 optimizer_ar,
                 logger,
+                teacher_trainer=teacher_trainer,
             )
         dist.barrier()
         if train_steps >= max_steps:
@@ -815,7 +886,30 @@ if __name__ == "__main__":
     parser.add_argument("--beta1", type=float, default=0.9)
     parser.add_argument("--beta2", type=float, default=0.95)
     parser.add_argument("--max-grad-norm", type=float, default=0.0)
-    parser.add_argument("--ema", type=float, default=0.9999)
+    parser.add_argument(
+        "--ema",
+        type=float,
+        default=0.9999,
+        help="Deployment EMA decay: averaged full model used for sampling, "
+        "preview and the exported checkpoint. Set <=0 to disable.",
+    )
+    parser.add_argument(
+        "--teacher-ema",
+        type=float,
+        default=-1.0,
+        help="Target-teacher EMA decay: averaged model used ONLY to produce the "
+        "CFG target velocities (v_c, v_u) during training when --cfg-omega > 1. "
+        "Set <=0 to reuse the deployment EMA as the teacher (no extra copy); "
+        "set >0 to maintain a dedicated teacher copy with this decay.",
+    )
+    parser.add_argument(
+        "--teacher-ema-backbone",
+        action="store_true",
+        help="Option 2: also draw the target-side conditioning vector from the "
+        "teacher EMA backbone (not just the head). Only affects the CFG target, so "
+        "it requires --cfg-omega > 1. Orthogonal to TTUR; costs one extra backbone "
+        "forward per step.",
+    )
     parser.add_argument("--token-sample-size", type=int, default=-1)
     parser.add_argument("--time-logit-mean", type=float, default=-0.4)
     parser.add_argument("--time-logit-std", type=float, default=1.0)

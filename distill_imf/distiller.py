@@ -155,7 +155,7 @@ class SphereARMeanFlowTrainer(nn.Module):
         return anchor
 
     def meanflow_loss(
-        self, class_id, clean_latents, position_indices=None, ema_head=None
+        self, class_id, clean_latents, position_indices=None, ema_head=None, teacher=None
     ):
         bsz, seq_len, latent_dim = clean_latents.shape
         if position_indices is None:
@@ -194,18 +194,31 @@ class SphereARMeanFlowTrainer(nn.Module):
             v_g = v_t.clone()
             cfg_delta = torch.zeros_like(v_t)
         else:
-            target_head = ema_head if ema_head is not None else self.meanflow_head
+            # Target velocities v_c/v_u are always detached (no grad flows back
+            # into the student here). Two sources of the target-side conditioning:
+            #   - teacher given  -> EMA-teacher *backbone* conditioning + EMA head
+            #     (option 2: stable conditioning, costs one extra backbone forward)
+            #   - teacher None   -> online backbone conditioning + (EMA or online) head
+            #     (option 1: cheap; the online backbone keeps its gradient path)
+            if teacher is not None:
+                with torch.no_grad():
+                    conds_t = teacher.training_conditions(class_id, clean_latents)
+                cond_t, uncond_t = self._cond_pair_for_positions(conds_t, positions)
+                target_head = teacher.meanflow_head
+            else:
+                cond_t, uncond_t = cond, uncond
+                target_head = ema_head if ema_head is not None else self.meanflow_head
             with torch.no_grad():
                 v_c = target_head(
                     z_t,
                     zero_h,
-                    cond,
+                    cond_t,
                     mode="v",
                 )
                 v_u = target_head(
                     z_t,
                     zero_h,
-                    uncond,
+                    uncond_t,
                     mode="v",
                 )
             cfg_delta_fm = v_c - v_u
@@ -300,10 +313,10 @@ class SphereARMeanFlowTrainer(nn.Module):
         }
         return loss, logs
 
-    def forward(self, images, class_id, position_indices=None, ema_head=None):
+    def forward(self, images, class_id, position_indices=None, ema_head=None, teacher=None):
         clean_latents = self.encode_real_latents(images)
         return self.meanflow_loss(
-            class_id, clean_latents, position_indices, ema_head=ema_head
+            class_id, clean_latents, position_indices, ema_head=ema_head, teacher=teacher
         )
 
     @torch.no_grad()

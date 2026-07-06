@@ -103,8 +103,33 @@ The defaults follow the iMF JAX config: logit-normal time distribution
 AdamW `meanflow_lr=1e-3`, `ar_lr=2e-4`, AR update ratio `4`,
 `weight_decay=0`, `beta2=0.95`, EMA `0.9999`. Training uses pure flow matching
 (`cfg_omega=1.0`) without CFG distillation; classifier-free guidance is applied
-at inference time via `--preview-cfg` / `--cfg-scale`. The EMA model is used as
-the teacher for target velocity computation when `cfg_omega > 1`.
+at inference time via `--preview-cfg` / `--cfg-scale`.
+
+### EMA models
+
+There are two independent EMA knobs, kept separate on purpose:
+
+- `--ema` — **deployment EMA** decay. The averaged full model used for
+  sampling, preview, and the exported checkpoint. This is the model you deploy.
+- `--teacher-ema` — **target-teacher EMA** decay. A separate averaged model used
+  *only* to produce the CFG target velocities (`v_c`, `v_u`) during training when
+  `--cfg-omega > 1`. Default `-1.0` reuses the deployment EMA as the teacher (no
+  extra copy); set `> 0` to maintain a dedicated teacher with its own decay.
+
+By default the target head reads conditioning from the **online** AR backbone —
+so the backbone keeps its gradient path (option 1). To instead draw the
+target-side conditioning vector from the teacher EMA backbone (option 2), pass
+`--teacher-ema-backbone`. This costs one extra backbone forward per step.
+
+The teacher only enters the loss through the CFG target `v_c - v_u`, so
+`--teacher-ema-backbone` requires `--cfg-omega > 1`. Without CFG the regression
+target is `v_g = noise - x0` — the exact, model-free instantaneous velocity —
+so a teacher has no slot in the loss (stabilizing the head's *input* conditioning
+in that regime is TTUR's job, not the EMA teacher's). The teacher EMA is
+**orthogonal to TTUR** and composes with any `--ar-update-ratio`: TTUR slows the
+online backbone's update cadence, the teacher EMA stabilizes the target signal.
+Never feed EMA-backbone conditioning to the *student* path — that would cut the
+online backbone's only gradient source and freeze it.
 
 Resume:
 
