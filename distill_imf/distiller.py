@@ -155,7 +155,13 @@ class SphereARMeanFlowTrainer(nn.Module):
         return anchor
 
     def meanflow_loss(
-        self, class_id, clean_latents, position_indices=None, ema_head=None, teacher=None
+        self,
+        class_id,
+        clean_latents,
+        position_indices=None,
+        ema_head=None,
+        teacher=None,
+        log_metrics=False,
     ):
         bsz, seq_len, latent_dim = clean_latents.shape
         if position_indices is None:
@@ -207,20 +213,14 @@ class SphereARMeanFlowTrainer(nn.Module):
                 cond_t, uncond_t = cond, uncond
                 target_head = ema_head if ema_head is not None else self.meanflow_head
             with torch.no_grad():
-                v_c = target_head(
-                    z_t,
-                    t,
+                v_out = target_head(
+                    torch.cat([z_t, z_t], dim=0),
+                    torch.cat([t, t], dim=0),
                     None,
-                    cond_t,
+                    torch.cat([cond_t, uncond_t], dim=0),
                     mode="v",
                 )
-                v_u = target_head(
-                    z_t,
-                    t,
-                    None,
-                    uncond_t,
-                    mode="v",
-                )
+                v_c, v_u = v_out.chunk(2, dim=0)
             cfg_delta_fm = v_c - v_u
             coef = (1.0 - 1.0 / omega).view(-1, 1)
             v_g_fm = v_t + coef * cfg_delta_fm
@@ -274,50 +274,65 @@ class SphereARMeanFlowTrainer(nn.Module):
         if self.training:
             loss = loss + self._ddp_zero_anchor(loss)
 
-        logs = {
-            "imf_h": h_img.mean().detach(),
-            "imf_t": t_img.mean().detach(),
-            "imf_flow_matching_frac": fm_mask_img.mean().detach(),
-            "imf_cfg_omega": omega_img.mean().detach(),
-            "imf_cfg_t_min": cfg_t_min_img.mean().detach(),
-            "imf_cfg_t_max": cfg_t_max_img.mean().detach(),
-            "imf_class_dropout_frac": drop_mask.float().mean().detach(),
-            "imf_loss_u": (compound_u.float() - v_g.float()).pow(2).mean().detach(),
-            "imf_loss_v": (v_for_loss.float() - v_g.float()).pow(2).mean().detach(),
-            "imf_loss_u_raw": loss_u_raw.mean().detach(),
-            "imf_loss_v_raw": loss_v_raw.mean().detach(),
-            "imf_loss_u_adaptive": loss_u_adaptive.mean().detach(),
-            "imf_loss_v_adaptive": loss_v_adaptive.mean().detach(),
-            "imf_u_rms": tensor_rms(u),
-            "imf_compound_u_rms": tensor_rms(compound_u),
-            "imf_v_rms": tensor_rms(v_for_loss),
-            "imf_vg_rms": tensor_rms(v_g),
-            "imf_vt_rms": tensor_rms(v_t),
-            "imf_vc_rms": tensor_rms(v_c),
-            "imf_vu_rms": tensor_rms(v_u),
-            "imf_cfg_delta_rms": tensor_rms(cfg_delta),
-            "imf_dudt_rms": tensor_rms(dudt),
-            "imf_cond_delta_rms": tensor_rms(cond - uncond),
-            "imf_u_final_weight_rms": tensor_rms(
-                self.meanflow_head.net.final_layer.linear.weight
-            ),
-            "imf_v_final_weight_rms": tensor_rms(
-                self.meanflow_head.v_final_layer.linear.weight
-            ),
-            "imf_u_final_bias_rms": tensor_rms(
-                self.meanflow_head.net.final_layer.linear.bias
-            ),
-            "imf_v_final_bias_rms": tensor_rms(
-                self.meanflow_head.v_final_layer.linear.bias
-            ),
-            "imf_num_positions": torch.tensor(float(num_pos), device=x0.device),
-        }
+        logs = {}
+        if log_metrics:
+            logs = {
+                "imf_h": h_img.mean().detach(),
+                "imf_t": t_img.mean().detach(),
+                "imf_flow_matching_frac": fm_mask_img.mean().detach(),
+                "imf_cfg_omega": omega_img.mean().detach(),
+                "imf_cfg_t_min": cfg_t_min_img.mean().detach(),
+                "imf_cfg_t_max": cfg_t_max_img.mean().detach(),
+                "imf_class_dropout_frac": drop_mask.float().mean().detach(),
+                "imf_loss_u": (compound_u.float() - v_g.float()).pow(2).mean().detach(),
+                "imf_loss_v": (v_for_loss.float() - v_g.float()).pow(2).mean().detach(),
+                "imf_loss_u_raw": loss_u_raw.mean().detach(),
+                "imf_loss_v_raw": loss_v_raw.mean().detach(),
+                "imf_loss_u_adaptive": loss_u_adaptive.mean().detach(),
+                "imf_loss_v_adaptive": loss_v_adaptive.mean().detach(),
+                "imf_u_rms": tensor_rms(u),
+                "imf_compound_u_rms": tensor_rms(compound_u),
+                "imf_v_rms": tensor_rms(v_for_loss),
+                "imf_vg_rms": tensor_rms(v_g),
+                "imf_vt_rms": tensor_rms(v_t),
+                "imf_vc_rms": tensor_rms(v_c),
+                "imf_vu_rms": tensor_rms(v_u),
+                "imf_cfg_delta_rms": tensor_rms(cfg_delta),
+                "imf_dudt_rms": tensor_rms(dudt),
+                "imf_cond_delta_rms": tensor_rms(cond - uncond),
+                "imf_u_final_weight_rms": tensor_rms(
+                    self.meanflow_head.net.final_layer.linear.weight
+                ),
+                "imf_v_final_weight_rms": tensor_rms(
+                    self.meanflow_head.v_final_layer.linear.weight
+                ),
+                "imf_u_final_bias_rms": tensor_rms(
+                    self.meanflow_head.net.final_layer.linear.bias
+                ),
+                "imf_v_final_bias_rms": tensor_rms(
+                    self.meanflow_head.v_final_layer.linear.bias
+                ),
+                "imf_num_positions": torch.tensor(float(num_pos), device=x0.device),
+            }
         return loss, logs
 
-    def forward(self, images, class_id, position_indices=None, ema_head=None, teacher=None):
+    def forward(
+        self,
+        images,
+        class_id,
+        position_indices=None,
+        ema_head=None,
+        teacher=None,
+        log_metrics=False,
+    ):
         clean_latents = self.encode_real_latents(images)
         return self.meanflow_loss(
-            class_id, clean_latents, position_indices, ema_head=ema_head, teacher=teacher
+            class_id,
+            clean_latents,
+            position_indices,
+            ema_head=ema_head,
+            teacher=teacher,
+            log_metrics=log_metrics,
         )
 
     @torch.no_grad()

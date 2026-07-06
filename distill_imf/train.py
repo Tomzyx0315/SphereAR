@@ -709,6 +709,9 @@ def main(args):
             do_ar_update = train_steps % args.ar_update_ratio == 0
             step_logs = {}
             accum_scale = 1.0 / args.grad_accum_steps
+            collect_metrics = (
+                args.log_every > 0 and (train_steps + 1) % args.log_every == 0
+            )
 
             for accum_idx, (images, classes) in enumerate(microbatches):
                 sync_gradients = accum_idx == args.grad_accum_steps - 1
@@ -739,23 +742,29 @@ def main(args):
                             position_indices=position_indices,
                             ema_head=ema_head,
                             teacher=teacher,
+                            log_metrics=collect_metrics,
                         )
                     (loss * accum_scale).backward()
-                    micro_logs = {"imf_loss": loss.detach(), **loss_logs}
-                    for key, value in micro_logs.items():
-                        if torch.is_tensor(value):
-                            value = value.detach().float().item()
-                        step_logs[key] = step_logs.get(key, 0.0) + float(value)
+                    if collect_metrics:
+                        micro_logs = {"imf_loss": loss.detach(), **loss_logs}
+                        for key, value in micro_logs.items():
+                            if torch.is_tensor(value):
+                                value = value.detach().float().item()
+                            step_logs[key] = step_logs.get(key, 0.0) + float(value)
 
-            meanflow_grad_norm = compute_grad_norm(meanflow_params, device)
-            ar_grad_norm = compute_grad_norm(ar_params, device)
-            grad_norm = (meanflow_grad_norm.pow(2) + ar_grad_norm.pow(2)).sqrt()
+            meanflow_grad_norm = None
+            ar_grad_norm = None
             if args.max_grad_norm > 0:
-                torch.nn.utils.clip_grad_norm_(
+                meanflow_grad_norm = torch.nn.utils.clip_grad_norm_(
                     meanflow_params, args.max_grad_norm
                 )
                 if do_ar_update:
-                    torch.nn.utils.clip_grad_norm_(ar_params, args.max_grad_norm)
+                    ar_grad_norm = torch.nn.utils.clip_grad_norm_(
+                        ar_params, args.max_grad_norm
+                    )
+            elif collect_metrics:
+                meanflow_grad_norm = compute_grad_norm(meanflow_params, device)
+                ar_grad_norm = compute_grad_norm(ar_params, device)
             cur_meanflow_lr = adjust_learning_rate(
                 args,
                 train_steps,
@@ -768,18 +777,24 @@ def main(args):
                 optimizer_ar,
                 args.ar_lr,
             )
-            logs = {
-                key: value / args.grad_accum_steps
-                for key, value in step_logs.items()
-            }
-            logs.update(selected_meanflow_param_stats(get_orig_model(trainer)))
-            logs["lr_meanflow"] = cur_meanflow_lr
-            logs["lr_ar"] = cur_ar_lr
-            logs["lr_ar_effective"] = cur_ar_lr if do_ar_update else 0.0
-            logs["ar_update"] = float(do_ar_update)
-            logs["grad_norm"] = grad_norm.detach().float().item()
-            logs["grad_meanflow_norm"] = meanflow_grad_norm.detach().float().item()
-            logs["grad_ar_backbone_norm"] = ar_grad_norm.detach().float().item()
+            if collect_metrics:
+                if meanflow_grad_norm is None:
+                    meanflow_grad_norm = compute_grad_norm(meanflow_params, device)
+                if ar_grad_norm is None:
+                    ar_grad_norm = compute_grad_norm(ar_params, device)
+                grad_norm = (meanflow_grad_norm.pow(2) + ar_grad_norm.pow(2)).sqrt()
+                logs = {
+                    key: value / args.grad_accum_steps
+                    for key, value in step_logs.items()
+                }
+                logs.update(selected_meanflow_param_stats(get_orig_model(trainer)))
+                logs["lr_meanflow"] = cur_meanflow_lr
+                logs["lr_ar"] = cur_ar_lr
+                logs["lr_ar_effective"] = cur_ar_lr if do_ar_update else 0.0
+                logs["ar_update"] = float(do_ar_update)
+                logs["grad_norm"] = grad_norm.detach().float().item()
+                logs["grad_meanflow_norm"] = meanflow_grad_norm.detach().float().item()
+                logs["grad_ar_backbone_norm"] = ar_grad_norm.detach().float().item()
             optimizer_meanflow.step()
             if do_ar_update:
                 optimizer_ar.step()
@@ -793,12 +808,13 @@ def main(args):
                 )
                 teacher_trainer.model.vae.eval()
 
-            update_running(running, running_counts, logs)
+            if collect_metrics:
+                update_running(running, running_counts, logs)
             log_count += 1
             train_steps += 1
             epoch_steps += 1
 
-            if train_steps % args.log_every == 0:
+            if collect_metrics:
                 torch.cuda.synchronize()
                 elapsed = time.time() - start_time
                 reduced = reduce_running(running, running_counts, device)
