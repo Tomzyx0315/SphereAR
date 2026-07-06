@@ -106,6 +106,7 @@ def save_checkpoint(
     discriminator,
     opt_student,
     opt_fake,
+    opt_real,
     opt_disc,
     logger,
     keep_epoch=False,
@@ -123,8 +124,12 @@ def save_checkpoint(
     }
     if args.self_forcing:
         checkpoint["ar_backbone"] = ar_backbone_state_dict(teacher)
+    if args.self_forcing_train_real_score:
+        checkpoint["real_score_head"] = teacher.head.state_dict()
     if discriminator is not None:
         checkpoint["discriminator"] = unwrap_model(discriminator).state_dict()
+    if opt_real is not None:
+        checkpoint["optimizer_real"] = opt_real.state_dict()
     if opt_disc is not None:
         checkpoint["optimizer_disc"] = opt_disc.state_dict()
     path = os.path.join(args.results_dir, "last.pt")
@@ -203,6 +208,9 @@ def save_preview_samples(args, distiller, step, device, ptdtype, logger, tb_writ
     finally:
         if args.self_forcing:
             set_ar_backbone_trainable(distiller.teacher, True)
+            if args.self_forcing_train_real_score:
+                distiller.teacher.head.train()
+                set_module_requires_grad(distiller.teacher.head, True)
         else:
             distiller.teacher.train(teacher_was_training)
         student.train(student_was_training)
@@ -275,6 +283,20 @@ def load_distill_weights(
             f"{source} has no ar_backbone; self-forcing keeps the AR backbone "
             "loaded from --teacher-ckpt."
         )
+    if "real_score_head" in checkpoint:
+        if args.self_forcing_train_real_score:
+            teacher.head.load_state_dict(checkpoint["real_score_head"], strict=True)
+            logger.info(f"Loaded self-forcing real-score head from {source}.")
+        else:
+            logger.info(
+                f"Ignored real-score head weights in {source} because "
+                "--self-forcing-train-real-score is disabled."
+            )
+    elif args.self_forcing_train_real_score:
+        logger.info(
+            f"{source} has no real_score_head; trainable real score starts from "
+            "--teacher-ckpt."
+        )
 
 
 def load_init_from(args, teacher, student_head, fake_score_head, discriminator, logger):
@@ -301,7 +323,7 @@ def load_init_from(args, teacher, student_head, fake_score_head, discriminator, 
 
 
 def load_resume(args, teacher, student_head, fake_score_head, discriminator,
-                opt_student, opt_fake, opt_disc, logger):
+                opt_student, opt_fake, opt_real, opt_disc, logger):
     if not args.resume:
         return 0, 0
     if not os.path.exists(args.resume):
@@ -323,6 +345,19 @@ def load_resume(args, teacher, student_head, fake_score_head, discriminator,
             raise KeyError(f"--resume checkpoint {args.resume} is missing {key}.")
     opt_student.load_state_dict(checkpoint["optimizer_student"])
     opt_fake.load_state_dict(checkpoint["optimizer_fake"])
+    if opt_real is not None:
+        if "optimizer_real" in checkpoint:
+            opt_real.load_state_dict(checkpoint["optimizer_real"])
+        else:
+            logger.info(
+                f"--resume checkpoint {args.resume} has no optimizer_real; "
+                "real-score optimizer starts fresh."
+            )
+    elif "optimizer_real" in checkpoint:
+        raise ValueError(
+            f"--resume found optimizer_real in {args.resume}, but "
+            "--self-forcing-train-real-score is disabled."
+        )
     if opt_disc is not None:
         if "optimizer_disc" not in checkpoint:
             raise KeyError(
@@ -360,6 +395,7 @@ def tensorboard_tag(key):
         "dm_loss": "loss/dm",
         "gan_g_loss": "loss/gan_g",
         "fake_score_loss": "loss/fake_score",
+        "real_score_loss": "loss/real_score",
         "disc_loss": "loss/discriminator",
         "dm_grad_norm": "dmd/grad_norm",
         "dm_real_fake_gap": "dmd/teacher_fake_gap",
@@ -367,6 +403,7 @@ def tensorboard_tag(key):
         "logits_fake_mean": "gan/logits_fake_mean",
         "grad_student_norm": "grad/student_norm",
         "grad_fake_score_norm": "grad/fake_score_norm",
+        "grad_real_score_norm": "grad/real_score_norm",
         "grad_discriminator_norm": "grad/discriminator_norm",
         "grad_ar_backbone_norm": "grad/ar_backbone_norm",
     }
@@ -380,6 +417,7 @@ def write_tensorboard_scalars(
     steps_per_sec,
     opt_student,
     opt_fake,
+    opt_real,
     opt_disc,
 ):
     if writer is None:
@@ -391,6 +429,10 @@ def write_tensorboard_scalars(
     writer.add_scalar("train/steps_per_sec", steps_per_sec, train_steps)
     writer.add_scalar("train/lr_student", opt_student.param_groups[0]["lr"], train_steps)
     writer.add_scalar("train/lr_fake_score", opt_fake.param_groups[0]["lr"], train_steps)
+    if opt_real is not None:
+        writer.add_scalar(
+            "train/lr_real_score", opt_real.param_groups[0]["lr"], train_steps
+        )
     if opt_disc is not None:
         writer.add_scalar(
             "train/lr_discriminator", opt_disc.param_groups[0]["lr"], train_steps
@@ -552,8 +594,13 @@ def main(args):
             "--diffusion-gan is only supported with --gan-domain latent_grid "
             "or latent_token."
         )
+    if args.self_forcing_train_real_score and not args.self_forcing:
+        raise ValueError("--self-forcing-train-real-score requires --self-forcing.")
     teacher = load_teacher(args, device, logger)
     set_ar_backbone_trainable(teacher, args.self_forcing)
+    if args.self_forcing_train_real_score:
+        teacher.head.train()
+        set_module_requires_grad(teacher.head, True)
     student_head = OneStepHead(teacher.head).to(device)
     fake_score_head = FakeScoreHead(teacher.head).to(device)
     discriminator = build_discriminator(
@@ -582,6 +629,11 @@ def main(args):
     opt_fake = create_optimizer(
         fake_score_head.parameters(), args.fake_score_lr, args.weight_decay
     )
+    opt_real = (
+        create_optimizer(teacher.head.parameters(), args.real_score_lr, args.weight_decay)
+        if args.self_forcing_train_real_score
+        else None
+    )
     opt_disc = (
         create_optimizer(discriminator.parameters(), args.disc_lr, args.weight_decay)
         if discriminator is not None
@@ -604,6 +656,7 @@ def main(args):
         discriminator,
         opt_student,
         opt_fake,
+        opt_real,
         opt_disc,
         logger,
     )
@@ -674,8 +727,10 @@ def main(args):
     )
     logger.info(
         f"Self-forcing: {args.self_forcing}; "
+        f"train real score: {args.self_forcing_train_real_score}; "
         f"trainable student/generator params: {count_parameters(generator_params):,}; "
-        f"trainable AR backbone params: {count_parameters(list(ar_backbone_parameters(teacher))):,}"
+        f"trainable AR backbone params: {count_parameters(list(ar_backbone_parameters(teacher))):,}; "
+        f"trainable real-score params: {count_parameters(teacher.head.parameters()):,}"
     )
     logger.info(
         f"Clean prefix noise: prob={args.prefix_noise_prob}; "
@@ -764,6 +819,8 @@ def main(args):
 
             opt_student.zero_grad(set_to_none=True)
             opt_fake.zero_grad(set_to_none=True)
+            if opt_real is not None:
+                opt_real.zero_grad(set_to_none=True)
             if discriminator is not None and args.gan_weight > 0:
                 opt_disc.zero_grad(set_to_none=True)
 
@@ -782,7 +839,7 @@ def main(args):
                     real_latents = None
                     if (not args.self_forcing and args.prefix_mode == "real") or (
                         args.gan_domain in {"latent_grid", "latent_token"}
-                    ):
+                    ) or args.self_forcing_train_real_score:
                         real_latents = distiller.encode_real_latents(real_images)
 
                     prefix_latents = None
@@ -874,6 +931,14 @@ def main(args):
                             generated_latents.detach(), conds.detach(), position_indices
                         )
                     (fake_score_loss * accum_scale).backward()
+                    if opt_real is not None:
+                        with torch.amp.autocast("cuda", dtype=ptdtype):
+                            real_score_loss = distiller.real_score_loss(
+                                real_latents, real_classes, position_indices
+                            )
+                        (real_score_loss * accum_scale).backward()
+                    else:
+                        real_score_loss = torch.tensor(0.0, device=device)
 
                     if discriminator is not None and args.gan_weight > 0:
                         with torch.no_grad():
@@ -934,6 +999,7 @@ def main(args):
 
                     micro_logs = {
                         "fake_score_loss": fake_score_loss.detach(),
+                        "real_score_loss": real_score_loss.detach(),
                         "disc_loss": disc_loss.detach(),
                         **gan_logs,
                     }
@@ -973,6 +1039,18 @@ def main(args):
                 )
             step_logs["grad_fake_score_norm"] = float(fake_grad_norm.detach().float())
             opt_fake.step()
+            if opt_real is not None:
+                real_score_params = list(teacher.head.parameters())
+                all_reduce_trainable_grads(real_score_params)
+                real_grad_norm = grad_norm(real_score_params, device)
+                if args.max_grad_norm > 0:
+                    torch.nn.utils.clip_grad_norm_(
+                        real_score_params, args.max_grad_norm
+                    )
+                step_logs["grad_real_score_norm"] = float(
+                    real_grad_norm.detach().float()
+                )
+                opt_real.step()
             if discriminator is not None and args.gan_weight > 0:
                 disc_grad_norm = grad_norm(discriminator.parameters(), device)
                 if args.max_grad_norm > 0:
@@ -1024,6 +1102,7 @@ def main(args):
                         steps_per_sec,
                         opt_student,
                         opt_fake,
+                        opt_real,
                         opt_disc,
                     )
                 running = {}
@@ -1046,6 +1125,7 @@ def main(args):
                     discriminator,
                     opt_student,
                     opt_fake,
+                    opt_real,
                     opt_disc,
                     logger,
                 )
@@ -1076,6 +1156,7 @@ def main(args):
                 discriminator,
                 opt_student,
                 opt_fake,
+                opt_real,
                 opt_disc,
                 logger,
                 keep_epoch=epoch_steps >= steps_per_epoch,
@@ -1116,6 +1197,7 @@ if __name__ == "__main__":
     parser.add_argument("--num-workers", type=int, default=8)
     parser.add_argument("--student-lr", type=float, default=2e-6)
     parser.add_argument("--fake-score-lr", type=float, default=2e-6)
+    parser.add_argument("--real-score-lr", type=float, default=2e-6)
     parser.add_argument("--disc-lr", type=float, default=2e-6)
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--max-grad-norm", type=float, default=10.0)
@@ -1126,6 +1208,14 @@ if __name__ == "__main__":
         "--self-forcing",
         action="store_true",
         help="Use student autoregressive rollout as prefixes and train the AR backbone with the one-step head.",
+    )
+    parser.add_argument(
+        "--self-forcing-train-real-score",
+        action="store_true",
+        help=(
+            "Also update the teacher diffusion head during self-forcing, using "
+            "real-latent flow matching at the same frequency as fake-score updates."
+        ),
     )
     detach_group = parser.add_mutually_exclusive_group()
     detach_group.add_argument(

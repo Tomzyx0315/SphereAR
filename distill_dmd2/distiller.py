@@ -579,3 +579,37 @@ class SphereARDMD2Distiller:
 
         pred_velocity = self.fake_score_head(x_t, t, cond)
         return F.mse_loss(pred_velocity, target_velocity, reduction="mean")
+
+    def real_score_loss(self, real_latents, class_id, position_indices=None):
+        conds = self.teacher_forced_conditions(
+            class_id, real_latents, teacher_score_cfg=True
+        )
+        real_latents, conds, _positions = self._select_positions(
+            real_latents, conds, position_indices
+        )
+        bsz, num_pos, latent_dim = real_latents.shape
+        x = real_latents.detach().permute(1, 0, 2).reshape(num_pos * bsz, latent_dim)
+
+        if self.teacher_score_cfg_mult == 2:
+            cond_by_branch = conds.reshape(2, bsz, num_pos, -1)
+            cond = torch.cat(
+                [
+                    cond_by_branch[0].permute(1, 0, 2).reshape(num_pos * bsz, -1),
+                    cond_by_branch[1].permute(1, 0, 2).reshape(num_pos * bsz, -1),
+                ],
+                dim=0,
+            )
+            x = torch.cat([x, x], dim=0)
+        else:
+            cond = conds.permute(1, 0, 2).reshape(num_pos * bsz, -1)
+
+        with torch.autocast(device_type="cuda", enabled=False):
+            t = torch.randn(x.shape[0], device=x.device).sigmoid()
+            noise = torch.randn_like(x)
+            x_t = (1.0 - t.view(-1, 1)) * noise + t.view(-1, 1) * x
+            target_velocity = x - noise
+        pred_velocity = self.teacher.head.net(x_t, t, cond)
+        with torch.autocast(device_type="cuda", enabled=False):
+            return F.mse_loss(
+                pred_velocity.float(), target_velocity, reduction="mean"
+            )
