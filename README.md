@@ -6,9 +6,9 @@ This repository adds a DMD2-style one-step distillation pipeline for the SphereA
 
 The distillation pipeline trains a one-step student head on top of a frozen SphereAR teacher. The teacher provides the VAE, autoregressive trunk, class conditioning path, and pretrained diffusion head. The default prefix mode is `real`: the current real batch is encoded by the frozen VAE, then the frozen AR trunk builds per-token conditions from the real-image latent prefixes. The student maps one noise vector plus the current AR condition to one hyperspherical latent token.
 
-The student head is initialized from the teacher diffusion head. For each generated latent token, the one-step prediction is normalized with the same VAE latent normalization used by SphereAR sampling. The generated latent grid is decoded by the frozen VAE for the GAN generator loss.
+The student head is initialized from the teacher diffusion head. For each generated latent token, the one-step prediction is normalized with the same VAE latent normalization used by SphereAR sampling.
 
-The training code also supports `teacher_forcing` prefixes, where the teacher first samples a clean latent token sequence with its multi-step diffusion head. `real` and `teacher_cache` prefixes can optionally add token-wise prefix noise before AR conditioning. Sampling uses the autoregressive student path.
+The training code also supports `teacher_forcing` prefixes, where the teacher first samples a clean latent token sequence with its multi-step diffusion head. `real` and `teacher_cache` prefixes can optionally add token-wise prefix noise before AR conditioning. Sampling for checking always uses the autoregressive student path.
 
 `teacher_cache` prefixes use offline-cached teacher clean latent grids. The AR
 conditions are still built online from those cached clean prefixes, but the
@@ -19,11 +19,11 @@ Self-forcing is available as a second-stage training mode with `--self-forcing`.
 The generator objective is the weighted sum of:
 
 - Distribution matching loss: generated latents are noised at a random timestep, then scored by the frozen teacher diffusion head and a trainable fake score head. Their predicted clean-latent gap defines the DMD gradient surrogate used to update the one-step student.
-- GAN generator loss: generated samples are evaluated by a class-conditional discriminator. The default domain is decoded images; `--gan-domain latent_grid`, `--gan-domain latent_token`, and `--gan-domain none` are available ablations. Latent GAN domains can enable DMD2-style diffusion-GAN input noising with `--diffusion-gan`.
+- GAN generator loss: generated samples are evaluated by a class-conditional discriminator. The default domain is the full latent grid (`--gan-domain latent_grid`); `--gan-domain image` (decoded images), `--gan-domain latent_token`, and `--gan-domain none` are available ablations. Latent GAN domains can enable DMD2-style diffusion-GAN input noising with `--diffusion-gan`.
 
 The fake score head is also initialized from the teacher diffusion head and is trained online on generated latents. The discriminator is trained on real ImageNet images with their dataset labels and decoded student samples with their sampled class labels. The same generated batch is reused for the student update, fake score update, and discriminator fake branch.
 
-Classifier-free guidance has two controls. `--teacher-sample-cfg-scale` controls the teacher samples used as clean prefixes in `teacher_forcing` mode and teacher-cache generation; it is unused by the default `real` prefix mode. `--cfg-scale` follows DMD2-main placement semantics: it only controls conditional/null score combination for the frozen teacher score in the DMD loss. The one-step student and fake score head are trained and sampled without CFG. The recommended teacher-score CFG setting is `--cfg-scale 4.6 --cfg-schedule linear`.
+Classifier-free guidance has two controls. `--teacher-sample-cfg-scale` controls the teacher samples used as clean prefixes in `teacher_forcing` mode and teacher-cache generation; it is unused by the default `real` prefix mode. `--cfg-scale` (with `--cfg-schedule`) sets the guidance strength inside the DMD loss, and `--cfg-mode` chooses where that guidance is applied. `--cfg-mode symmetric` (default) guides the one-step student prediction, the fake score head, and sampling in addition to the frozen teacher score; this matches the pre-`16ef65e` behavior and gives the better FID because the fixpoint stays at the conditional distribution and CFG sharpens at sample time. `--cfg-mode teacher_only` follows DMD2-main placement, guiding the frozen teacher score alone while the student and fake score run unguided. The recommended setting is `--cfg-scale 4.6 --cfg-schedule linear --cfg-mode symmetric`.
 
 `--token-sample-size` subsamples raster positions for the distribution matching and fake score losses. It also controls the sampled positions for `--gan-domain latent_token`; image and latent-grid GANs still use the full generated grid.
 
@@ -160,7 +160,7 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --token-sample-size 256 \
   --cfg-scale 4.6 \
   --cfg-schedule linear \
-  --gan-domain image \
+  --gan-domain latent_grid \
   --disc-type resnet \
   --disc-dim 64 \
   --gan-loss non-saturating \
@@ -210,7 +210,7 @@ torchrun --nproc_per_node=8 \
   --token-sample-size 256 \
   --cfg-scale 4.6 \
   --cfg-schedule linear \
-  --gan-domain image \
+  --gan-domain latent_grid \
   --disc-type resnet \
   --disc-dim 64 \
   --gan-loss non-saturating \
@@ -259,7 +259,7 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --token-sample-size 256 \
   --cfg-scale 4.6 \
   --cfg-schedule linear \
-  --gan-domain image \
+  --gan-domain latent_grid \
   --disc-type resnet \
   --disc-dim 64 \
   --gan-loss non-saturating \
@@ -294,7 +294,7 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --patch-size 16 \
   --latent-dim 16 \
   --global-batch-size 512 \
-  --grad-accum-steps 4 \
+  --grad-accum-steps 1 \
   --student-lr 5e-7 \
   --fake-score-lr 5e-7 \
   --disc-lr 5e-7 \
@@ -302,10 +302,11 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --gan-weight 3e-3 \
   --dfake-gen-update-ratio 5 \
   --self-forcing \
+  --no-self-forcing-detach-cache \
   --token-sample-size 256 \
   --cfg-scale 4.6 \
   --cfg-schedule linear \
-  --gan-domain image \
+  --gan-domain latent_grid \
   --disc-type resnet \
   --disc-dim 64 \
   --gan-loss non-saturating \
@@ -318,33 +319,6 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --mixed-precision bf16
 ```
 
-Useful training options:
-
-```bash
---max-steps 200000
---grad-accum-steps 1
---ckpt-every 1000
---log-every 50
---preview-every 1000 --preview-num 16
---init-from /path/to/stage1/last.pt
---disc-dim 64
---prefix-mode real
---prefix-noise-schedule linear --prefix-noise-prob-start 0.0 --prefix-noise-prob 0.25 --prefix-noise-t-min 0.8 --prefix-noise-t-max 1.0
---self-forcing
---no-self-forcing-detach-cache
---gan-domain image
---gan-domain latent_grid
---gan-domain latent_token
---gan-domain none
---diffusion-gan
---token-sample-size 64
---token-sample-size -1
---teacher-sample-cfg-scale 1.0
---cfg-scale 1.0
---cfg-scale 4.6
---cfg-schedule linear
-```
-
 ## Sampling
 
 Sample with the distilled student:
@@ -354,7 +328,7 @@ export TEACHER_CKPT=/path/to/SphereAR_B.pt
 export DISTILL_CKPT=/path/to/runs/spherear_b_dmd2/last.pt
 export SAMPLE_DIR=/path/to/samples
 export MODEL=SphereAR-B
-export RUN_NAME=spherear_b_dmd2_last_cfg1.0_seed99_n50000
+export RUN_NAME=spherear_b_dmd2_last_cfg4.6_seed99_n50000
 
 torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   distill_dmd2/sample_ddp.py \

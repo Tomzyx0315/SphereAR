@@ -83,17 +83,47 @@ def main(args):
     student_head.load_state_dict(checkpoint["student_head"], strict=True)
     student_head.eval()
 
+    # Resolve CFG regime. Prefer values baked into the checkpoint's training args
+    # so sampling matches how the student was trained; CLI flags override.
+    ckpt_args = checkpoint.get("args", None)
+
+    def _from_ckpt(name, default):
+        if ckpt_args is not None and hasattr(ckpt_args, name):
+            return getattr(ckpt_args, name)
+        return default
+
+    cfg_mode = (
+        args.cfg_mode if args.cfg_mode is not None else _from_ckpt("cfg_mode", "symmetric")
+    )
+    cfg_scale = (
+        args.cfg_scale if args.cfg_scale is not None else _from_ckpt("cfg_scale", 4.6)
+    )
+    cfg_schedule = (
+        args.cfg_schedule
+        if args.cfg_schedule is not None
+        else _from_ckpt("cfg_schedule", "linear")
+    )
+    if rank == 0:
+        print(
+            f"Sampling CFG: mode={cfg_mode} scale={cfg_scale} schedule={cfg_schedule}"
+        )
+
     distiller = SphereARDMD2Distiller(
         teacher=teacher,
         student_head=student_head,
         fake_score_head=student_head,
         discriminator=None,
+        cfg_scale=cfg_scale,
+        cfg_schedule=cfg_schedule,
+        cfg_mode=cfg_mode,
     )
 
     model_string_name = args.model.replace("/", "-")
     ckpt_string_name = checkpoint_string(args.distill_ckpt)
+    cfg_tag = f"cfg-{cfg_scale}-{cfg_schedule}-" if cfg_scale > 1.0 else ""
     folder_name = (
         f"{model_string_name}-dmd2-{ckpt_string_name}-size-{args.image_size}-"
+        f"{cfg_tag}"
         f"seed-{args.seed}-"
         f"n-{args.num_fid_samples}"
     )
@@ -164,6 +194,26 @@ if __name__ == "__main__":
     parser.add_argument("--sample-name", type=str, default="")
     parser.add_argument("--per-proc-batch-size", type=int, default=32)
     parser.add_argument("--num-fid-samples", type=int, default=50000)
+    parser.add_argument(
+        "--cfg-mode",
+        type=str,
+        default=None,
+        choices=["symmetric", "teacher_only"],
+        help="Override the CFG regime; defaults to the checkpoint's training value.",
+    )
+    parser.add_argument(
+        "--cfg-scale",
+        type=float,
+        default=None,
+        help="Override CFG scale; defaults to the checkpoint's training value.",
+    )
+    parser.add_argument(
+        "--cfg-schedule",
+        type=str,
+        default=None,
+        choices=["linear", "constant"],
+        help="Override CFG schedule; defaults to the checkpoint's training value.",
+    )
     parser.add_argument("--seed", type=int, default=99)
     parser.add_argument(
         "--mixed-precision", type=str, default="bf16", choices=["none", "bf16"]

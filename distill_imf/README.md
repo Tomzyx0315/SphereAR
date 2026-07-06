@@ -20,28 +20,33 @@ z_t = (1 - t) x0 + t eps
 v_t = eps - x0
 ```
 
-The first simple setting fixes the distilled CFG target with training
-hyperparameters `cfg_omega`, `cfg_t_min`, and `cfg_t_max`. These values are not
-model inputs; they only define the guided teacher velocity used as the training
-target. When `cfg_omega > 1`, the EMA MeanFlow head computes the conditional and
-unconditional velocities `v_c`, `v_u` for target construction and JVP tangent,
-providing a stable target despite online model updates. When `cfg_omega = 1`,
-CFG is disabled and the computation is skipped entirely — `v_g = v_t` and the
-JVP tangent uses the ground-truth velocity directly. The loss is
+The distilled CFG target is fixed with training hyperparameters `cfg_omega`,
+`cfg_t_min`, and `cfg_t_max`. These values are not model inputs; they only define
+the guided teacher velocity used as the training target. When `cfg_omega > 1`,
+the MeanFlow head computes the conditional and unconditional velocities `v_c`,
+`v_u` (under stop-gradient) for target construction and JVP tangent. When
+`cfg_omega = 1`, CFG is disabled and the computation is skipped entirely —
+`v_g = v_t` and the JVP tangent uses the ground-truth velocity directly. The
+loss is
 
 ```text
-V = u_theta(z_t, h)
-    + h stopgrad(d/dt u_theta(z_t, h))
 h = t - r
 
+V = u_theta(z_t, t, h)
+    + h stopgrad(d/dt u_theta(z_t, t, h))
+
 loss = adaptive_mse(V, stopgrad(v_g))
-     + adaptive_mse(v_theta(z_t, h), stopgrad(v_g))
+     + adaptive_mse(v_theta(z_t, t), stopgrad(v_g))
 ```
+
+The shared trunk and auxiliary `v` branch condition on `t` with a medium-scale
+sinusoidal embedder (`time_factor=128`). The `u` branch additionally receives an
+`h` embedder with a slightly higher frequency scale (`time_factor=256`).
 
 Sampling starts from Gaussian latent noise at each AR position and applies
 
 ```text
-z_r = z_t - (t - r) u_theta(z_t, t - r)
+z_r = z_t - (t - r) u_theta(z_t, t, t - r)
 ```
 
 For one-step sampling, `t=1` and `r=0`.
@@ -71,19 +76,20 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --patch-size 16 \
   --latent-dim 16 \
   --global-batch-size 512 \
-  --grad-accum-steps 4 \
-  --meanflow-lr 1e-3 \
-  --ar-lr 2e-4 \
-  --ar-update-ratio 4 \
+  --grad-accum-steps 1 \
+  --meanflow-lr 3e-4 \
   --warmup-epochs 10 \
-  --weight-decay 0.0 \
+  --weight-decay 5e-2 \
   --beta2 0.95 \
+  --max-grad-norm 1.0 \
   --ema 0.9999 \
   --token-sample-size 256 \
   --time-logit-mean -0.4 \
   --time-logit-std 1.0 \
   --data-proportion 0.5 \
-  --cfg-omega 1.0 \
+  --cfg-omega 4.0 \
+  --cfg-t-min 0.4 \
+  --cfg-t-max 0.65 \
   --class-dropout-prob 0.1 \
   --norm-p 1.0 \
   --norm-eps 0.01 \
@@ -93,82 +99,15 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --preview-every 1000 \
   --preview-num 16 \
   --preview-batch-size 8 \
-  --preview-steps 4 \
-  --preview-cfg 4.6
+  --preview-steps 1 \
+  --preview-cfg 1.0
 ```
-
-The defaults follow the iMF JAX config: logit-normal time distribution
-`P_mean=-0.4`, `P_std=1.0`, `data_proportion=0.5`,
-`class_dropout_prob=0.1`, adaptive weighting `norm_p=1.0`, `norm_eps=0.01`,
-AdamW `meanflow_lr=1e-3`, `ar_lr=2e-4`, AR update ratio `4`,
-`weight_decay=0`, `beta2=0.95`, EMA `0.9999`. Training uses pure flow matching
-(`cfg_omega=1.0`) without CFG distillation; classifier-free guidance is applied
-at inference time via `--preview-cfg` / `--cfg-scale`.
-
-### EMA models
-
-There are two independent EMA knobs, kept separate on purpose:
-
-- `--ema` — **deployment EMA** decay. The averaged full model used for
-  sampling, preview, and the exported checkpoint. This is the model you deploy.
-- `--teacher-ema` — **target-teacher EMA** decay. A separate averaged model used
-  *only* to produce the CFG target velocities (`v_c`, `v_u`) during training when
-  `--cfg-omega > 1`. Default `-1.0` reuses the deployment EMA as the teacher (no
-  extra copy); set `> 0` to maintain a dedicated teacher with its own decay.
-
-By default the target head reads conditioning from the **online** AR backbone —
-so the backbone keeps its gradient path (option 1). To instead draw the
-target-side conditioning vector from the teacher EMA backbone (option 2), pass
-`--teacher-ema-backbone`. This costs one extra backbone forward per step.
-
-The teacher only enters the loss through the CFG target `v_c - v_u`, so
-`--teacher-ema-backbone` requires `--cfg-omega > 1`. Without CFG the regression
-target is `v_g = noise - x0` — the exact, model-free instantaneous velocity —
-so a teacher has no slot in the loss (stabilizing the head's *input* conditioning
-in that regime is TTUR's job, not the EMA teacher's). The teacher EMA is
-**orthogonal to TTUR** and composes with any `--ar-update-ratio`: TTUR slows the
-online backbone's update cadence, the teacher EMA stabilizes the target signal.
-Never feed EMA-backbone conditioning to the *student* path — that would cut the
-online backbone's only gradient source and freeze it.
 
 Resume:
 
 ```bash
-torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
-  distill_imf/train.py \
-  --data-path $DATA_PATH \
-  --data-index-path $DATA_INDEX_PATH \
-  --vae-ckpt $VAE_CKPT \
-  --results-dir $RESULT_DIR \
-  --resume $RESULT_DIR/last.pt \
-  --model SphereAR-B \
-  --image-size 256 \
-  --patch-size 16 \
-  --latent-dim 16 \
-  --global-batch-size 1024 \
-  --grad-accum-steps 1 \
-  --meanflow-lr 1e-3 \
-  --ar-lr 2e-4 \
-  --ar-update-ratio 4 \
-  --warmup-epochs 10 \
-  --weight-decay 0.0 \
-  --beta2 0.95 \
-  --ema 0.9999 \
-  --token-sample-size 256 \
-  --time-logit-mean -0.4 \
-  --time-logit-std 1.0 \
-  --data-proportion 0.5 \
-  --cfg-omega 1.0 \
-  --class-dropout-prob 0.1 \
-  --norm-p 1.0 \
-  --norm-eps 0.01 \
-  --mixed-precision bf16 \
-  --log-every 100 \
-  --ckpt-every 1000 \
-  --preview-every 1000 \
-  --preview-num 16 \
-  --preview-batch-size 8 \
-  --preview-cfg 4.6
+# Use the same command as above and add:
+--resume $RESULT_DIR/last.pt
 ```
 
 Training writes `last.pt`, rotates the previous checkpoint to `prev.pt`, keeps
@@ -186,13 +125,108 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --patch-size 16 \
   --latent-dim 16 \
   --num-sampling-steps 1 \
-  --cfg-scale 4.6 \
   --per-proc-batch-size 32 \
   --num-fid-samples 50000 \
   --to-npz
 ```
 
-Sampling uses EMA weights by default. Add `--no-ema` to sample online weights.
-Inference-time CFG (`--cfg-scale`) linearly extrapolates between conditional and
-unconditional velocity predictions, then projects back to the sphere after each
-ODE step. Set `--cfg-scale 1.0` to disable.
+Sampling uses the deployment EMA weights by default. Add `--no-ema` to sample
+online weights. 
+
+## Extensions beyond iMeanFlow
+
+The first training command follows the plain iMeanFlow-style setup. The knobs
+below are additions on top of that setup; they are all **off by default**, so
+omitting them gives the plain iMF behavior. Enable them only to ablate.
+
+### TTUR (two-timescale updates)
+
+Train the AR backbone on a slower timescale than the MeanFlow head:
+
+- `--ar-lr <lr>` — AR backbone learning rate. Defaults to `--meanflow-lr` (single
+  LR, no TTUR). Set lower (e.g. `1e-5`) to slow the backbone.
+- `--ar-update-ratio <N>` — step the backbone once every `N` optimizer steps
+  (`1` = every step = iMF; `>1` = TTUR).
+
+Rationale: the head is a learned "critic" that turns velocity error into the
+backbone's conditioning gradient. Slowing the backbone lets the head stay a good
+critic, so the backbone receives better-directed gradients. It is a coupled-system
+dynamics choice, not steepest descent on a single loss.
+
+### Target-teacher EMA
+
+The CFG targets `v_c`/`v_u` come from the online head by default (iMF). Two knobs,
+fully **decoupled** from the deployment `--ema` (which only affects sampling):
+
+- `--teacher-ema <decay>` — the only switch affecting the targets, and only when
+  `--cfg-omega > 1`. Default `-1.0` = no teacher (online targets, iMF). Set `> 0`
+  to maintain a dedicated EMA teacher that supplies a more stable target.
+- `--teacher-ema-backbone` — also draw the target-side conditioning vector from
+  the teacher EMA backbone, not just the head (requires `--teacher-ema > 0`).
+  Costs one extra backbone forward per step.
+
+Notes: the teacher only enters through the CFG target `v_c - v_u`, so it does
+nothing when `cfg_omega = 1` (there the target is the exact, model-free
+`v_g = noise - x0`). It is orthogonal to TTUR and composes with any
+`--ar-update-ratio`. Never feed EMA-backbone conditioning to the *student* path —
+that would cut the online backbone's only gradient source and freeze it.
+
+### Pure flow matching + inference-time CFG
+
+Instead of distilling a fixed `omega` into the model, train a plain flow-matching
+model and apply guidance only at sampling:
+
+- Train with `--cfg-omega 1.0` (no distillation; the `cfg-t-min/max` knobs are
+  ignored).
+- Guide at inference with `--preview-cfg <s>` (preview) and `--cfg-scale <s>`
+  (sampling), `s > 1`. This linearly extrapolates between the conditional and
+  unconditional velocity predictions, then projects back to the sphere after each
+  ODE step. Requires `--class-dropout-prob > 0` during training so the model
+  learns an unconditional branch.
+
+### Preview / sampling steps
+
+- `--preview-steps <N>` — ODE steps for training-time preview images (default 1,
+  matching iMF's single-step eval; higher gives cleaner previews).
+- Multi-step sampling uses a uniform `linspace(1, 0, N+1)` schedule, same as iMF.
+
+## Differences from iMeanFlow
+
+This implementation keeps the iMeanFlow training objective, but adapts the
+conditioning interface to SphereAR's latent-token MLP head.
+
+The reference iMeanFlow DiT does not explicitly condition on `t`; it conditions
+on `h = t - r` plus class / CFG tokens. Those scalar conditions are injected as
+prefix tokens, and the transformer has enough depth and attention capacity to
+read and mix them with image tokens. In that setting, a low-frequency scalar
+embedding can still work because the token slot itself carries condition identity
+and the transformer can repeatedly attend to it.
+
+SphereAR's diffusion head is much smaller and uses AdaLN modulation instead of
+prefix-token attention. For this reason, `distill_imf` makes the scalar
+conditioning more explicit:
+
+```text
+v branch: y_v = SiLU(E_t(t) + E_c(c))
+u branch: y_u = SiLU(E_t(t) + E_h(h) + E_c(c))
+```
+
+The auxiliary `v` head only receives `t` because it represents the instantaneous
+velocity at the current noisy point. The `u` head receives both `t` and `h`,
+because it represents the average velocity over the interval from `t` to `r`.
+
+The timestep frequencies are also adjusted. SphereAR's original diffusion head
+uses a `1000 * t` sinusoidal embedding, which gives strong timestep resolution
+but can make the iMF JVP term numerically sharper. The reference iMeanFlow
+scalar embedder uses no such `1000x` factor, which is gentler but may be too
+weak for this additive AdaLN-style MLP head. This repo therefore uses medium
+frequency scales:
+
+```text
+E_t: time_factor = 128
+E_h: time_factor = 256
+```
+
+This keeps `t` and `h` on comparable scales, gives `h` enough resolution to
+distinguish step sizes, and avoids feeding SphereAR's full `1000 * t` frequency
+directly into the iMF JVP path.

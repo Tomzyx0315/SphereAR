@@ -34,7 +34,8 @@ The default distillation baseline is:
 --token-sample-size 256
 --cfg-scale 4.6
 --cfg-schedule linear
---gan-domain image
+--cfg-mode symmetric
+--gan-domain latent_grid
 --disc-type resnet
 --gan-loss non-saturating
 --dfake-gen-update-ratio 5
@@ -235,7 +236,7 @@ Behavior:
   is 8192 bytes. A 1,281,167-sample ImageNet-scale cache is about 9.8 GiB for
   latents and roughly 10-11 GiB including labels and metadata.
 
-### Teacher-Score CFG
+### Distillation CFG
 
 Flags:
 
@@ -244,26 +245,36 @@ Flags:
 --cfg-scale 4.6
 --cfg-schedule linear
 --cfg-schedule constant
+--cfg-mode symmetric
+--cfg-mode teacher_only
 ```
 
-This CFG follows the DMD2-main placement semantics. It is used only inside the
-DMD loss path:
+`--cfg-scale`/`--cfg-schedule` set the guidance strength; `--cfg-mode` chooses
+where it is applied inside the DMD loss and at sampling:
 
-- conditional/null score combination for the frozen teacher diffusion head
-- no CFG for the one-step student generator
-- no CFG for the trainable fake score head or its fake-score training loss
+- `symmetric` (default): guides the frozen teacher score, the one-step student
+  prediction, the fake score head (and its training loss), and student
+  sampling. The generator fixpoint stays at the conditional distribution and
+  CFG sharpens at sample time — the pre-`16ef65e` behavior with the better FID.
+- `teacher_only`: guides the frozen teacher diffusion head alone; the student
+  and fake score run unguided (DMD2-main placement semantics).
+
+When `--cfg-scale 1.0` the two modes are identical (no guidance to place).
 
 Suggested comparisons:
 
 ```bash
 # Main baseline
---cfg-scale 4.6 --cfg-schedule linear
+--cfg-scale 4.6 --cfg-schedule linear --cfg-mode symmetric
 
-# Unguided teacher-score diagnostic
+# DMD2-main placement ablation
+--cfg-scale 4.6 --cfg-schedule linear --cfg-mode teacher_only
+
+# Unguided diagnostic
 --cfg-scale 1.0
 
-# Constant-schedule teacher-score ablation
---cfg-scale 4.6 --cfg-schedule constant
+# Constant-schedule ablation
+--cfg-scale 4.6 --cfg-schedule constant --cfg-mode symmetric
 ```
 
 ### Raster Position Sampling
@@ -356,13 +367,13 @@ GAN domains:
 
 - `image`: fake samples are decoded by the frozen VAE and discriminated against
   real images.
-- `latent_grid`: fake full latent grids are discriminated against VAE-encoded
-  real latent grids.
+- `latent_grid` (default): fake full latent grids are discriminated against
+  VAE-encoded real latent grids.
 - `latent_token`: sampled fake latent tokens are discriminated against sampled
   VAE-encoded real tokens with class and raster-position conditioning.
 - `none`: disables GAN loss and discriminator updates.
 
-Discriminator choices for `--gan-domain image`:
+Discriminator choices for the non-default `--gan-domain image`:
 
 - `resnet`: class-conditional spectral-norm projection ResNet discriminator.
 - `patchgan`: PatchGAN discriminator from the original SphereAR GAN utilities.
@@ -382,11 +393,12 @@ classifier while using SphereAR's own flow noising distribution.
 Suggested comparisons:
 
 ```bash
---gan-domain image --disc-type resnet --gan-loss non-saturating
+# Default baseline
 --gan-domain latent_grid --gan-loss non-saturating
 --gan-domain latent_grid --diffusion-gan --gan-loss non-saturating
 --gan-domain latent_token --token-sample-size 64 --gan-loss non-saturating
 --gan-domain latent_token --token-sample-size 64 --diffusion-gan --gan-loss non-saturating
+--gan-domain image --disc-type resnet --gan-loss non-saturating
 --gan-domain none --gan-weight 0
 --disc-type resnet --gan-loss non-saturating
 --disc-type resnet --gan-loss hinge
@@ -551,9 +563,21 @@ Logging behavior:
 
 ### Sampling CFG
 
-DMD2-style student sampling does not use CFG. `distill_dmd2/sample_ddp.py`
-therefore has no sampling CFG flags; the autoregressive student is sampled with
-the conditional class path only.
+Flags:
+
+```bash
+--cfg-mode symmetric
+--cfg-scale 4.6
+--cfg-schedule linear
+```
+
+`distill_dmd2/sample_ddp.py` resolves the CFG regime from the checkpoint's
+training args by default, so the student is sampled the same way it was
+trained; the flags above override that per run. Under `--cfg-mode symmetric`
+the autoregressive student applies sample-space CFG (cond/null classes fed
+through the AR trunk, guidance combined on the student prediction). Under
+`--cfg-mode teacher_only` — or whenever `--cfg-scale 1.0` — sampling uses the
+conditional class path only.
 
 ### Sampling Throughput
 

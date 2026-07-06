@@ -696,6 +696,7 @@ def main(args):
         discriminator=discriminator,
         cfg_scale=args.cfg_scale,
         cfg_schedule=args.cfg_schedule,
+        cfg_mode=args.cfg_mode,
         gan_loss_type=args.gan_loss,
     )
 
@@ -1192,14 +1193,25 @@ if __name__ == "__main__":
         default=1.0,
         help="Upper bound for t in noisy_prefix = t * clean + (1 - t) * noise.",
     )
-    parser.add_argument("--cfg-scale", type=float, default=1.0)
+    parser.add_argument("--cfg-scale", type=float, default=4.6)
     parser.add_argument(
         "--cfg-schedule", type=str, default="linear", choices=["linear", "constant"]
     )
     parser.add_argument(
+        "--cfg-mode",
+        type=str,
+        default="symmetric",
+        choices=["symmetric", "teacher_only"],
+        help=(
+            "symmetric: CFG guides the student, fake score, and sampling "
+            "(pre-16ef65e, better FID). teacher_only: guides the teacher score "
+            "alone (DMD2-main semantics)."
+        ),
+    )
+    parser.add_argument(
         "--gan-domain",
         type=str,
-        default="image",
+        default="latent_grid",
         choices=["image", "latent_grid", "latent_token", "none"],
     )
     parser.add_argument(

@@ -8,9 +8,9 @@ from torch.utils.checkpoint import checkpoint
 from SphereAR.diff_head import FinalLayer, MlpEncoder, ResBlock
 
 
-def meanflow_timestep_embedding(t, dim, max_period=10000):
+def meanflow_timestep_embedding(t, dim, max_period=10000, time_factor=1.0):
     half = dim // 2
-    t = t.float()
+    t = time_factor * t.float()
     freqs = torch.exp(
         -math.log(max_period)
         * torch.arange(start=0, end=half, dtype=torch.float32, device=t.device)
@@ -24,9 +24,9 @@ def meanflow_timestep_embedding(t, dim, max_period=10000):
 
 
 class MeanFlowTimestepEmbedder(nn.Module):
-    """iMeanFlow-style scalar embedder without SphereAR's 1000x time scaling."""
+    """Sinusoidal scalar embedder with an explicit frequency scale."""
 
-    def __init__(self, hidden_size, frequency_embedding_size=256):
+    def __init__(self, hidden_size, frequency_embedding_size=256, time_factor=1.0):
         super().__init__()
         self.mlp = nn.Sequential(
             nn.Linear(frequency_embedding_size, hidden_size, bias=True),
@@ -34,6 +34,7 @@ class MeanFlowTimestepEmbedder(nn.Module):
             nn.Linear(hidden_size, hidden_size, bias=True),
         )
         self.frequency_embedding_size = frequency_embedding_size
+        self.time_factor = time_factor
         self.initialize_weights()
 
     def initialize_weights(self):
@@ -43,7 +44,11 @@ class MeanFlowTimestepEmbedder(nn.Module):
         nn.init.constant_(self.mlp[2].bias, 0)
 
     def forward(self, t):
-        t_freq = meanflow_timestep_embedding(t, self.frequency_embedding_size)
+        t_freq = meanflow_timestep_embedding(
+            t,
+            self.frequency_embedding_size,
+            time_factor=self.time_factor,
+        )
         return self.mlp(t_freq)
 
 
@@ -74,7 +79,14 @@ class MeanFlowHead(nn.Module):
             num_ada_ln_blocks=shared_ada_ln_blocks,
             grad_checkpointing=False,
         )
-        self.net.time_embed = MeanFlowTimestepEmbedder(base_net.model_channels)
+        self.net.time_embed = MeanFlowTimestepEmbedder(
+            base_net.model_channels,
+            time_factor=128.0,
+        )
+        self.h_embed = MeanFlowTimestepEmbedder(
+            base_net.model_channels,
+            time_factor=256.0,
+        )
         self.u_tail = nn.ModuleList(
             [ResBlock(base_net.model_channels) for _ in range(tail_depth)]
         )
@@ -143,12 +155,24 @@ class MeanFlowHead(nn.Module):
         ada_idx = min(block_idx * num_ada_ln // num_blocks, num_ada_ln - 1)
         return self.net.ada_ln_blocks[ada_idx](y).chunk(3, dim=-1)
 
-    def _run_trunk(self, x_t, scalar, cond):
-        x = self.net.input_proj(x_t)
-        t = self.net.time_embed(scalar)
-        c = self.net.cond_embed(cond)
+    @staticmethod
+    def _prepare_scalar(scalar, batch_size, device):
+        scalar = scalar.to(device=device, dtype=torch.float32)
+        if scalar.ndim == 0:
+            scalar = scalar.expand(batch_size)
+        return scalar.reshape(batch_size)
 
-        y = F.silu(t + c)
+    def _base_conditioning(self, t, cond):
+        t = self.net.time_embed(t)
+        c = self.net.cond_embed(cond)
+        return F.silu(t + c), t, c
+
+    def _u_conditioning(self, h, t_embed, cond_embed):
+        h = self.h_embed(h)
+        return F.silu(t_embed + h + cond_embed)
+
+    def _run_trunk(self, x_t, y):
+        x = self.net.input_proj(x_t)
         if self.net.grad_checkpointing and self.training:
             for i, block in enumerate(self.net.res_blocks):
                 scale, shift, gate = self._trunk_modulation(y, i)
@@ -157,7 +181,7 @@ class MeanFlowHead(nn.Module):
             for i, block in enumerate(self.net.res_blocks):
                 scale, shift, gate = self._trunk_modulation(y, i)
                 x = block(x, scale, shift, gate)
-        return x, y
+        return x
 
     def _run_tail(self, x, tail, ada_ln_blocks, y):
         if self.net.grad_checkpointing and self.training:
@@ -170,17 +194,24 @@ class MeanFlowHead(nn.Module):
                 x = block(x, scale, shift, gate)
         return x
 
-    def forward(self, x_t, scalar, cond, mode="u"):
-        scalar = scalar.to(dtype=torch.float32)
-        x, y = self._run_trunk(x_t, scalar, cond)
-        if mode == "u":
-            u_x = self._run_tail(x, self.u_tail, self.u_tail_ada_ln_blocks, y)
-            return self.net.final_layer(u_x, y)
+    def forward(self, x_t, t, h, cond, mode="u"):
+        batch_size = x_t.shape[0]
+        t = self._prepare_scalar(t, batch_size, x_t.device)
+        y_v, t_embed, cond_embed = self._base_conditioning(t, cond)
+        x = self._run_trunk(x_t, y_v)
         if mode == "v":
-            v_x = self._run_tail(x, self.v_tail, self.v_tail_ada_ln_blocks, y)
-            return self.v_final_layer(v_x, y)
+            v_x = self._run_tail(x, self.v_tail, self.v_tail_ada_ln_blocks, y_v)
+            return self.v_final_layer(v_x, y_v)
+        if h is None:
+            raise ValueError("MeanFlowHead requires h for mode='u' and mode='both'.")
+        h = self._prepare_scalar(h, batch_size, x_t.device)
+        if mode == "u":
+            y_u = self._u_conditioning(h, t_embed, cond_embed)
+            u_x = self._run_tail(x, self.u_tail, self.u_tail_ada_ln_blocks, y_u)
+            return self.net.final_layer(u_x, y_u)
         if mode == "both":
-            u_x = self._run_tail(x, self.u_tail, self.u_tail_ada_ln_blocks, y)
-            v_x = self._run_tail(x, self.v_tail, self.v_tail_ada_ln_blocks, y)
-            return self.net.final_layer(u_x, y), self.v_final_layer(v_x, y)
+            y_u = self._u_conditioning(h, t_embed, cond_embed)
+            u_x = self._run_tail(x, self.u_tail, self.u_tail_ada_ln_blocks, y_u)
+            v_x = self._run_tail(x, self.v_tail, self.v_tail_ada_ln_blocks, y_v)
+            return self.net.final_layer(u_x, y_u), self.v_final_layer(v_x, y_v)
         raise ValueError(f"Unknown MeanFlowHead mode: {mode}")

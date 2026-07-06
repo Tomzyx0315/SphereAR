@@ -185,8 +185,6 @@ class SphereARMeanFlowTrainer(nn.Module):
         z_t = (1.0 - t).view(-1, 1) * x0 + t.view(-1, 1) * noise
         v_t = noise - x0
 
-        zero_h = torch.zeros_like(t)
-
         no_cfg = self.cfg_omega == 1.0
         if no_cfg:
             v_c = v_t
@@ -211,13 +209,15 @@ class SphereARMeanFlowTrainer(nn.Module):
             with torch.no_grad():
                 v_c = target_head(
                     z_t,
-                    zero_h,
+                    t,
+                    None,
                     cond_t,
                     mode="v",
                 )
                 v_u = target_head(
                     z_t,
-                    zero_h,
+                    t,
+                    None,
                     uncond_t,
                     mode="v",
                 )
@@ -249,6 +249,7 @@ class SphereARMeanFlowTrainer(nn.Module):
         def fn(z_arg, t_arg, r_arg):
             return self.meanflow_head(
                 z_arg,
+                t_arg,
                 t_arg - r_arg,
                 cond_for_u,
                 mode="both",
@@ -390,12 +391,18 @@ class SphereARMeanFlowTrainer(nn.Module):
                     device=class_id.device,
                     dtype=torch.float32,
                 )
+                t_batch = torch.full(
+                    (bsz,),
+                    float(t.item()),
+                    device=class_id.device,
+                    dtype=torch.float32,
+                )
                 if use_cfg:
-                    u_cond = head(z, h, cond, mode="u")
-                    u_uncond = head(z, h, uncond, mode="u")
+                    u_cond = head(z, t_batch, h, cond, mode="u")
+                    u_uncond = head(z, t_batch, h, uncond, mode="u")
                     u = u_uncond + cfg_scale * (u_cond - u_uncond)
                 else:
-                    u = head(z, h, cond, mode="u")
+                    u = head(z, t_batch, h, cond, mode="u")
                 z = z - h.view(-1, 1).to(dtype=z.dtype) * u
                 z = F.normalize(z.float(), dim=-1) * (model.latent_dim**0.5)
                 z = z.to(dtype=cond.dtype)

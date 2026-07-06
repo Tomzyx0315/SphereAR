@@ -19,6 +19,7 @@ class SphereARDMD2Distiller:
         discriminator,
         cfg_scale=1.0,
         cfg_schedule="linear",
+        cfg_mode="symmetric",
         gan_loss_type="non-saturating",
         dm_eps=1e-6,
     ):
@@ -28,6 +29,9 @@ class SphereARDMD2Distiller:
         self.discriminator = discriminator
         self.cfg_scale = cfg_scale
         self.cfg_schedule = cfg_schedule
+        if cfg_mode not in ("symmetric", "teacher_only"):
+            raise ValueError(f"Unknown cfg mode: {cfg_mode}")
+        self.cfg_mode = cfg_mode
         self.gan_loss_type = gan_loss_type
         self.dm_eps = dm_eps
 
@@ -38,6 +42,17 @@ class SphereARDMD2Distiller:
     @property
     def teacher_score_cfg_mult(self):
         return 2 if self.cfg_scale > 1.0 else 1
+
+    @property
+    def student_fake_cfg(self):
+        """Whether the student generator and fake score also use CFG.
+
+        ``symmetric`` restores the pre-16ef65e behavior where CFG guides the
+        student sample-space prediction, the fake score, and sampling in
+        addition to the teacher score. ``teacher_only`` follows DMD2-main and
+        guides the frozen teacher score alone.
+        """
+        return self.cfg_mode == "symmetric"
 
     def _cfg_at_pos(self, pos):
         if self.cfg_scale <= 1.0:
@@ -60,9 +75,24 @@ class SphereARDMD2Distiller:
         student_head = (
             self.student_head if torch.is_grad_enabled() else unwrap_model(self.student_head)
         )
+        if self.student_fake_cfg and self.teacher_score_cfg_mult == 2:
+            noise = torch.cat([noise, noise], dim=0)
         pred = student_head(noise, cond)
+        if self.student_fake_cfg:
+            pred = self._combine_teacher_score_cfg(pred, pos)
         pred = self.teacher.vae.normalize(pred.view(pred.shape[0], 1, -1))
         return pred
+
+    def _student_conditions(self, conds, bsz):
+        """Conditions consumed by the student generator.
+
+        In ``symmetric`` mode the student runs its own CFG, so it needs the
+        full cond/null cond stack (``2*bsz``). In ``teacher_only`` mode it only
+        uses the conditional half.
+        """
+        if self.student_fake_cfg:
+            return conds
+        return self._conditional_conditions(conds, bsz)
 
     def _conditional_conditions(self, conds, bsz):
         if conds.shape[0] == bsz:
@@ -182,7 +212,11 @@ class SphereARDMD2Distiller:
     @torch.no_grad()
     def teacher_forced_conditions(self, class_id, teacher_latents, teacher_score_cfg=True):
         teacher = self.teacher
-        cfg_mult = self.teacher_score_cfg_mult if teacher_score_cfg else 1
+        cfg_mult = (
+            self.teacher_score_cfg_mult
+            if (teacher_score_cfg or self.student_fake_cfg)
+            else 1
+        )
         if cfg_mult == 2:
             cond_null = torch.ones_like(class_id) * teacher.num_classes
             class_for_ar = torch.cat([class_id, cond_null], dim=0)
@@ -208,7 +242,7 @@ class SphereARDMD2Distiller:
     def _generate_from_conditions(self, class_id, conds, requires_grad):
         bsz = class_id.shape[0]
         seq_len = self.teacher.h * self.teacher.w
-        student_conds = self._conditional_conditions(conds, bsz)
+        student_conds = self._student_conditions(conds, bsz)
         latents = []
         head_context = nullcontext() if requires_grad else torch.no_grad()
         with head_context:
@@ -278,7 +312,11 @@ class SphereARDMD2Distiller:
     ):
         """Roll out student tokens autoregressively and keep the AR graph when requested."""
         teacher = self.teacher
-        cfg_mult = self.teacher_score_cfg_mult if teacher_score_cfg else 1
+        cfg_mult = (
+            self.teacher_score_cfg_mult
+            if (teacher_score_cfg or self.student_fake_cfg)
+            else 1
+        )
         if cfg_mult == 2:
             cond_null = torch.ones_like(class_id) * teacher.num_classes
             class_for_ar = torch.cat([class_id, cond_null], dim=0)
@@ -320,7 +358,9 @@ class SphereARDMD2Distiller:
                     cond_flat = cond.view(-1, cond.shape[-1])
                     conds.append(cond_flat)
                     student_cond = (
-                        cond_flat[:act_bsz] if cfg_mult == 2 else cond_flat
+                        cond_flat[:act_bsz]
+                        if (cfg_mult == 2 and not self.student_fake_cfg)
+                        else cond_flat
                     )
 
                     noise = torch.randn(
@@ -471,6 +511,7 @@ class SphereARDMD2Distiller:
                 else:
                     cond_cond = cond_token_major[token_slice]
                     cond_teacher = cond_cond
+                fake_cond = cond_teacher if self.student_fake_cfg else cond_cond
                 real_x0.append(
                     self._score_x0_prediction(
                         teacher_head.net,
@@ -486,9 +527,9 @@ class SphereARDMD2Distiller:
                         fake_head,
                         x_t[token_slice],
                         t[token_slice],
-                        cond_cond,
+                        fake_cond,
                         pos,
-                        use_cfg=False,
+                        use_cfg=self.student_fake_cfg,
                     )
                 )
 
@@ -520,8 +561,21 @@ class SphereARDMD2Distiller:
         x_t = (1.0 - t.view(-1, 1)) * noise + t.view(-1, 1) * x
         target_velocity = x - noise
 
-        cond = self._conditional_conditions(conds, bsz)
-        cond = cond.permute(1, 0, 2).reshape(num_pos * bsz, -1)
+        if self.student_fake_cfg and self.teacher_score_cfg_mult == 2:
+            cond_by_branch = conds.reshape(2, bsz, num_pos, -1)
+            cond = torch.cat(
+                [
+                    cond_by_branch[0].permute(1, 0, 2).reshape(num_pos * bsz, -1),
+                    cond_by_branch[1].permute(1, 0, 2).reshape(num_pos * bsz, -1),
+                ],
+                dim=0,
+            )
+            x_t = torch.cat([x_t, x_t], dim=0)
+            t = torch.cat([t, t], dim=0)
+            target_velocity = torch.cat([target_velocity, target_velocity], dim=0)
+        else:
+            cond = self._conditional_conditions(conds, bsz)
+            cond = cond.permute(1, 0, 2).reshape(num_pos * bsz, -1)
 
         pred_velocity = self.fake_score_head(x_t, t, cond)
         return F.mse_loss(pred_velocity, target_velocity, reduction="mean")

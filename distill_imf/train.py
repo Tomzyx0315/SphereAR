@@ -490,6 +490,10 @@ def main(args):
     logger.info(args)
     logger.info(f"torch.compile enabled: {args.compile_model}")
 
+    # No TTUR by default: AR backbone shares the MeanFlow LR unless overridden.
+    if args.ar_lr is None:
+        args.ar_lr = args.meanflow_lr
+
     if not (0.0 <= args.imf_t_min < args.imf_t_max <= 1.0):
         raise ValueError("--imf-t-min/max must satisfy 0 <= min < max <= 1.")
     if not (0.0 <= args.data_proportion <= 1.0):
@@ -515,10 +519,10 @@ def main(args):
             raise ValueError(
                 "--teacher-ema-backbone requires --cfg-omega > 1 (no targets otherwise)."
             )
-        if not (args.ema > 0 or args.teacher_ema > 0):
+        if not args.teacher_ema > 0:
             raise ValueError(
-                "--teacher-ema-backbone needs an EMA teacher: "
-                "set --ema > 0 or --teacher-ema > 0."
+                "--teacher-ema-backbone needs a dedicated EMA teacher: "
+                "set --teacher-ema > 0."
             )
     if args.global_batch_size % (dist.get_world_size() * args.grad_accum_steps) != 0:
         raise ValueError(
@@ -578,8 +582,11 @@ def main(args):
             f"(decay={args.ema})"
         )
 
-    # Target-teacher EMA: only needed when CFG distillation is on (cfg_omega > 1).
-    # Reuse the deployment EMA unless a dedicated decay is requested.
+    # Target-teacher EMA: fully decoupled from the deployment EMA above, which is
+    # for sampling only. Only meaningful when CFG distillation is on (cfg_omega>1).
+    #   teacher_ema <= 0 -> no teacher; targets v_c/v_u use the ONLINE head
+    #                       (this is the original iMeanFlow behavior).
+    #   teacher_ema  > 0 -> dedicated EMA teacher with its own decay.
     teacher_trainer = None
     if args.cfg_omega > 1.0:
         if args.teacher_ema > 0:
@@ -591,13 +598,10 @@ def main(args):
                 f"{sum(p.numel() for p in teacher_trainer.parameters()):,} "
                 f"(dedicated, decay={args.teacher_ema})"
             )
-        elif ema_trainer is not None:
-            teacher_trainer = ema_trainer
-            logger.info(
-                f"Teacher EMA: reusing deployment EMA (decay={args.ema})."
-            )
         else:
-            logger.info("Teacher EMA: none; targets use the online head.")
+            logger.info(
+                "Teacher EMA: none; targets use the online head (iMF behavior)."
+            )
 
     start_epoch, train_steps = load_resume(
         args,
@@ -878,8 +882,20 @@ if __name__ == "__main__":
     parser.add_argument("--global-seed", type=int, default=42)
     parser.add_argument("--num-workers", type=int, default=16)
     parser.add_argument("--meanflow-lr", type=float, default=1e-4)
-    parser.add_argument("--ar-lr", type=float, default=1e-5)
-    parser.add_argument("--ar-update-ratio", type=int, default=5)
+    parser.add_argument(
+        "--ar-lr",
+        type=float,
+        default=None,
+        help="AR backbone LR. Defaults to --meanflow-lr (single LR, no TTUR). "
+        "Set lower to enable TTUR (an extension beyond iMeanFlow).",
+    )
+    parser.add_argument(
+        "--ar-update-ratio",
+        type=int,
+        default=1,
+        help="Update the AR backbone once every N optimizer steps. 1 = every "
+        "step (iMeanFlow). >1 enables TTUR (an extension beyond iMeanFlow).",
+    )
     parser.add_argument("--warmup-epochs", type=int, default=10)
     parser.add_argument("--warmup-steps", type=int, default=0)
     parser.add_argument("--weight-decay", type=float, default=0.0)
@@ -891,16 +907,17 @@ if __name__ == "__main__":
         type=float,
         default=0.9999,
         help="Deployment EMA decay: averaged full model used for sampling, "
-        "preview and the exported checkpoint. Set <=0 to disable.",
+        "preview and the exported checkpoint ONLY. Does not affect training "
+        "targets. Set <=0 to disable.",
     )
     parser.add_argument(
         "--teacher-ema",
         type=float,
         default=-1.0,
-        help="Target-teacher EMA decay: averaged model used ONLY to produce the "
-        "CFG target velocities (v_c, v_u) during training when --cfg-omega > 1. "
-        "Set <=0 to reuse the deployment EMA as the teacher (no extra copy); "
-        "set >0 to maintain a dedicated teacher copy with this decay.",
+        help="Target-teacher EMA decay (fully decoupled from --ema). The only "
+        "switch affecting the CFG targets v_c/v_u when --cfg-omega > 1. "
+        "<=0 (default): no teacher, targets use the ONLINE head (iMeanFlow "
+        "behavior). >0: maintain a dedicated EMA teacher with this decay.",
     )
     parser.add_argument(
         "--teacher-ema-backbone",
