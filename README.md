@@ -14,7 +14,7 @@ The training code also supports `teacher_forcing` prefixes, where the teacher fi
 conditions are still built online from those cached clean prefixes, but the
 expensive teacher multi-step sampling is removed from the training loop.
 
-Self-forcing is available as a second-stage training mode with `--self-forcing`. In this mode, the student rolls out latent tokens autoregressively and the AR prefix for position `i` is built from previously generated student tokens. The one-step head and AR backbone are optimized together; the VAE and teacher diffusion head stay frozen. Self-forcing detaches previous generated tokens and previous KV cache entries by default; use `--no-self-forcing-detach-cache` for the full-history-gradient ablation. Self-forcing checkpoints store the updated AR backbone, and sampling loads it automatically.
+Self-forcing is available as a second-stage training mode with `--self-forcing`. In this mode, the student rolls out latent tokens autoregressively and the AR prefix for position `i` is built from previously generated student tokens. The one-step head and AR backbone are optimized together; the VAE and teacher diffusion head stay frozen by default. Self-forcing detaches previous generated tokens and previous KV cache entries by default; use `--no-self-forcing-detach-cache` for the full-history-gradient ablation. Self-forcing checkpoints store the updated AR backbone, and sampling loads it automatically. As an experimental SphereAR-specific ablation, `--self-forcing-train-real-score` also updates the teacher diffusion head on real latents at the fake-score update frequency so the real score can track the moving AR-condition distribution; this is not part of the recommended command.
 
 The generator objective is the weighted sum of:
 
@@ -318,6 +318,8 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --tensorboard \
   --mixed-precision bf16
 ```
+
+The optional `--self-forcing-train-real-score --real-score-lr 5e-7` ablation can be added to this self-forcing command when testing whether the real score should adapt to the trainable AR backbone. It is intentionally omitted from the recommended command above.
 
 ## Sampling
 
