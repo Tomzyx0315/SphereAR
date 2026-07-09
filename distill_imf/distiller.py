@@ -42,6 +42,7 @@ class SphereARMeanFlowTrainer(nn.Module):
         class_dropout_prob=0.1,
         norm_p=1.0,
         norm_eps=0.01,
+        tangent_warmup_steps=0,
     ):
         super().__init__()
         self.model = model
@@ -57,6 +58,7 @@ class SphereARMeanFlowTrainer(nn.Module):
         self.class_dropout_prob = class_dropout_prob
         self.norm_p = norm_p
         self.norm_eps = norm_eps
+        self.tangent_warmup_steps = int(tangent_warmup_steps)
 
     @property
     def device(self):
@@ -162,6 +164,7 @@ class SphereARMeanFlowTrainer(nn.Module):
         ema_head=None,
         teacher=None,
         log_metrics=False,
+        tangent_warmup=None,
     ):
         bsz, seq_len, latent_dim = clean_latents.shape
         if position_indices is None:
@@ -245,6 +248,12 @@ class SphereARMeanFlowTrainer(nn.Module):
             cond_for_u = cond
 
         v_g = v_g.detach()
+        if tangent_warmup is None:
+            tangent_warmup_tensor = torch.ones((), device=x0.device, dtype=torch.float32)
+        else:
+            tangent_warmup_tensor = torch.as_tensor(
+                tangent_warmup, device=x0.device, dtype=torch.float32
+            ).clamp(0.0, 1.0)
 
         def fn(z_arg, t_arg, r_arg):
             return self.meanflow_head(
@@ -258,10 +267,15 @@ class SphereARMeanFlowTrainer(nn.Module):
         u, dudt, v_for_loss = torch.func.jvp(
             fn,
             (z_t, t, r),
-            (v_c.detach(), torch.ones_like(t), torch.zeros_like(r)),
+            (
+                v_c.detach(),
+                torch.ones_like(t) * tangent_warmup_tensor,
+                torch.zeros_like(r),
+            ),
             has_aux=True,
         )
-        compound_u = u + h.view(-1, 1) * dudt.detach()
+        correction = h.view(-1, 1) * dudt.detach()
+        compound_u = u + correction
 
         loss_u_per_token = squared_sum(compound_u, v_g).view(bsz, num_pos)
         loss_v_per_token = squared_sum(v_for_loss, v_g).view(bsz, num_pos)
@@ -291,6 +305,7 @@ class SphereARMeanFlowTrainer(nn.Module):
                 "imf_loss_u_adaptive": loss_u_adaptive.mean().detach(),
                 "imf_loss_v_adaptive": loss_v_adaptive.mean().detach(),
                 "imf_u_rms": tensor_rms(u),
+                "imf_correction_rms": tensor_rms(correction),
                 "imf_compound_u_rms": tensor_rms(compound_u),
                 "imf_v_rms": tensor_rms(v_for_loss),
                 "imf_vg_rms": tensor_rms(v_g),
@@ -299,6 +314,7 @@ class SphereARMeanFlowTrainer(nn.Module):
                 "imf_vu_rms": tensor_rms(v_u),
                 "imf_cfg_delta_rms": tensor_rms(cfg_delta),
                 "imf_dudt_rms": tensor_rms(dudt),
+                "imf_tangent_warmup": tangent_warmup_tensor.detach(),
                 "imf_cond_delta_rms": tensor_rms(cond - uncond),
                 "imf_u_final_weight_rms": tensor_rms(
                     self.meanflow_head.net.final_layer.linear.weight
@@ -324,6 +340,7 @@ class SphereARMeanFlowTrainer(nn.Module):
         ema_head=None,
         teacher=None,
         log_metrics=False,
+        tangent_warmup=None,
     ):
         clean_latents = self.encode_real_latents(images)
         return self.meanflow_loss(
@@ -333,6 +350,7 @@ class SphereARMeanFlowTrainer(nn.Module):
             ema_head=ema_head,
             teacher=teacher,
             log_metrics=log_metrics,
+            tangent_warmup=tangent_warmup,
         )
 
     @torch.no_grad()

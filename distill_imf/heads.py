@@ -55,10 +55,19 @@ class MeanFlowTimestepEmbedder(nn.Module):
 class MeanFlowHead(nn.Module):
     """SphereAR latent-token iMF head with average-velocity and auxiliary heads."""
 
-    def __init__(self, base_head):
+    def __init__(
+        self,
+        base_head,
+        t_time_factor=8.0,
+        h_time_factor=8.0,
+        adaln_mod_rms_clip=1.0,
+    ):
         super().__init__()
         base_net = base_head.net
         self.ch_target = base_head.ch_target
+        self.t_time_factor = float(t_time_factor)
+        self.h_time_factor = float(h_time_factor)
+        self.adaln_mod_rms_clip = float(adaln_mod_rms_clip)
         cond_dim = base_net.cond_embed.in_features
         total_blocks = base_net.num_res_blocks
         tail_depth = max(1, int(round(total_blocks / 4)) + 1)
@@ -81,11 +90,11 @@ class MeanFlowHead(nn.Module):
         )
         self.net.time_embed = MeanFlowTimestepEmbedder(
             base_net.model_channels,
-            time_factor=128.0,
+            time_factor=self.t_time_factor,
         )
         self.h_embed = MeanFlowTimestepEmbedder(
             base_net.model_channels,
-            time_factor=256.0,
+            time_factor=self.h_time_factor,
         )
         self.u_tail = nn.ModuleList(
             [ResBlock(base_net.model_channels) for _ in range(tail_depth)]
@@ -107,6 +116,23 @@ class MeanFlowHead(nn.Module):
         self._initialize_final_layer(self.net.final_layer)
         self._initialize_final_layer(self.v_final_layer)
         self.requires_grad_(True)
+
+    def config(self):
+        return {
+            "t_time_factor": self.t_time_factor,
+            "h_time_factor": self.h_time_factor,
+            "adaln_mod_rms_clip": self.adaln_mod_rms_clip,
+        }
+
+    def set_config(self, config):
+        if "t_time_factor" in config:
+            self.t_time_factor = float(config["t_time_factor"])
+            self.net.time_embed.time_factor = self.t_time_factor
+        if "h_time_factor" in config:
+            self.h_time_factor = float(config["h_time_factor"])
+            self.h_embed.time_factor = self.h_time_factor
+        if "adaln_mod_rms_clip" in config:
+            self.adaln_mod_rms_clip = float(config["adaln_mod_rms_clip"])
 
     @staticmethod
     def _initialize_tail(blocks):
@@ -149,11 +175,29 @@ class MeanFlowHead(nn.Module):
         nn.init.normal_(final_layer.linear.weight, std=0.02)
         nn.init.constant_(final_layer.linear.bias, 0)
 
+    def _clip_modulation(self, value):
+        if self.adaln_mod_rms_clip <= 0.0:
+            return value
+        value_float = value.float()
+        value_float = torch.nan_to_num(value_float, nan=0.0, posinf=0.0, neginf=0.0)
+        mean_sq = value_float.pow(2).mean(dim=-1, keepdim=True)
+        inv_rms = torch.rsqrt(mean_sq + 1e-6)
+        scale = (self.adaln_mod_rms_clip * inv_rms).clamp(max=1.0)
+        return (value_float * scale).to(dtype=value.dtype)
+
+    def _limit_resblock_modulation(self, scale, shift, gate):
+        return (
+            self._clip_modulation(scale),
+            self._clip_modulation(shift),
+            self._clip_modulation(gate),
+        )
+
     def _trunk_modulation(self, y, block_idx):
         num_blocks = len(self.net.res_blocks)
         num_ada_ln = len(self.net.ada_ln_blocks)
         ada_idx = min(block_idx * num_ada_ln // num_blocks, num_ada_ln - 1)
-        return self.net.ada_ln_blocks[ada_idx](y).chunk(3, dim=-1)
+        scale, shift, gate = self.net.ada_ln_blocks[ada_idx](y).chunk(3, dim=-1)
+        return self._limit_resblock_modulation(scale, shift, gate)
 
     @staticmethod
     def _prepare_scalar(scalar, batch_size, device):
@@ -187,12 +231,25 @@ class MeanFlowHead(nn.Module):
         if self.net.grad_checkpointing and self.training:
             for block, ada_ln_block in zip(tail, ada_ln_blocks):
                 scale, shift, gate = ada_ln_block(y).chunk(3, dim=-1)
+                scale, shift, gate = self._limit_resblock_modulation(
+                    scale, shift, gate
+                )
                 x = checkpoint(block, x, scale, shift, gate, use_reentrant=False)
         else:
             for block, ada_ln_block in zip(tail, ada_ln_blocks):
                 scale, shift, gate = ada_ln_block(y).chunk(3, dim=-1)
+                scale, shift, gate = self._limit_resblock_modulation(
+                    scale, shift, gate
+                )
                 x = block(x, scale, shift, gate)
         return x
+
+    def _run_final(self, final_layer, x, y):
+        scale, shift = final_layer.ada_ln_modulation(y).chunk(2, dim=-1)
+        scale = self._clip_modulation(scale)
+        shift = self._clip_modulation(shift)
+        x = final_layer.norm_final(x) * (1.0 + scale) + shift
+        return final_layer.linear(x)
 
     def forward(self, x_t, t, h, cond, mode="u"):
         batch_size = x_t.shape[0]
@@ -201,17 +258,19 @@ class MeanFlowHead(nn.Module):
         x = self._run_trunk(x_t, y_v)
         if mode == "v":
             v_x = self._run_tail(x, self.v_tail, self.v_tail_ada_ln_blocks, y_v)
-            return self.v_final_layer(v_x, y_v)
+            return self._run_final(self.v_final_layer, v_x, y_v)
         if h is None:
             raise ValueError("MeanFlowHead requires h for mode='u' and mode='both'.")
         h = self._prepare_scalar(h, batch_size, x_t.device)
         if mode == "u":
             y_u = self._u_conditioning(h, t_embed, cond_embed)
             u_x = self._run_tail(x, self.u_tail, self.u_tail_ada_ln_blocks, y_u)
-            return self.net.final_layer(u_x, y_u)
+            return self._run_final(self.net.final_layer, u_x, y_u)
         if mode == "both":
             y_u = self._u_conditioning(h, t_embed, cond_embed)
             u_x = self._run_tail(x, self.u_tail, self.u_tail_ada_ln_blocks, y_u)
             v_x = self._run_tail(x, self.v_tail, self.v_tail_ada_ln_blocks, y_v)
-            return self.net.final_layer(u_x, y_u), self.v_final_layer(v_x, y_v)
+            return self._run_final(self.net.final_layer, u_x, y_u), self._run_final(
+                self.v_final_layer, v_x, y_v
+            )
         raise ValueError(f"Unknown MeanFlowHead mode: {mode}")

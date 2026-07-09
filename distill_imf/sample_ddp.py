@@ -60,8 +60,11 @@ def create_npz_from_sample_folder(sample_dir, num=50_000, keep_pngs=False):
     return npz_path
 
 
-def load_checkpoint(args, model, meanflow_head):
-    checkpoint = torch.load(args.imf_ckpt, map_location="cpu", weights_only=False)
+def read_checkpoint(args):
+    return torch.load(args.imf_ckpt, map_location="cpu", weights_only=False)
+
+
+def load_checkpoint(args, checkpoint, model, meanflow_head):
     use_ema = not args.no_ema
     if use_ema and "ema_model" in checkpoint and "ema_meanflow_head" in checkpoint:
         model_state = checkpoint["ema_model"]
@@ -90,8 +93,12 @@ def main(args):
     torch.set_grad_enabled(False)
 
     model = create_model(args, device)
-    meanflow_head = MeanFlowHead(model.head).to(device)
-    used_ema = load_checkpoint(args, model, meanflow_head)
+    checkpoint = read_checkpoint(args)
+    meanflow_head = MeanFlowHead(
+        model.head,
+        **checkpoint.get("meanflow_head_config", {}),
+    ).to(device)
+    used_ema = load_checkpoint(args, checkpoint, model, meanflow_head)
     model.eval()
     meanflow_head.eval()
     requires_grad(model, False)

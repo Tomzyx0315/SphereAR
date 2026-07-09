@@ -39,9 +39,12 @@ loss = adaptive_mse(V, stopgrad(v_g))
      + adaptive_mse(v_theta(z_t, t), stopgrad(v_g))
 ```
 
-The shared trunk and auxiliary `v` branch condition on `t` with a medium-scale
-sinusoidal embedder (`time_factor=128`). The `u` branch additionally receives an
-`h` embedder with a slightly higher frequency scale (`time_factor=256`).
+The shared trunk and auxiliary `v` branch condition on `t` with a low-frequency
+sinusoidal embedder (`time_factor=8` by default). The `u` branch additionally
+receives an `h` embedder with the same default frequency scale. The JVP time
+direction is linearly warmed up over the first `--tangent-warmup-steps` optimizer
+steps, and AdaLN modulation vectors are RMS-capped by
+`--imf-adaln-mod-rms-clip`.
 
 Sampling starts from Gaussian latent noise at each AR position and applies
 
@@ -86,6 +89,10 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --token-sample-size 256 \
   --time-logit-mean -0.4 \
   --time-logit-std 1.0 \
+  --imf-t-time-factor 8 \
+  --imf-h-time-factor 8 \
+  --imf-adaln-mod-rms-clip 1.0 \
+  --tangent-warmup-steps 10000 \
   --data-proportion 0.5 \
   --cfg-omega 4.0 \
   --cfg-t-min 0.4 \
@@ -216,17 +223,28 @@ velocity at the current noisy point. The `u` head receives both `t` and `h`,
 because it represents the average velocity over the interval from `t` to `r`.
 
 The timestep frequencies are also adjusted. SphereAR's original diffusion head
-uses a `1000 * t` sinusoidal embedding, which gives strong timestep resolution
-but can make the iMF JVP term numerically sharper. The reference iMeanFlow
-scalar embedder uses no such `1000x` factor, which is gentler but may be too
-weak for this additive AdaLN-style MLP head. This repo therefore uses medium
-frequency scales:
+uses a `1000 * t` sinusoidal embedding, which gives strong timestep resolution in
+ordinary flow matching but can make the iMF JVP term numerically sharper because
+the derivative of the scalar embedding enters `d/dt u_theta`. Following the
+stability argument from continuous consistency models, this repo uses lower
+positional-style frequency scales by default:
 
 ```text
-E_t: time_factor = 128
-E_h: time_factor = 256
+E_t: time_factor = 8
+E_h: time_factor = 8
 ```
 
-This keeps `t` and `h` on comparable scales, gives `h` enough resolution to
-distinguish step sizes, and avoids feeding SphereAR's full `1000 * t` frequency
-directly into the iMF JVP path.
+The values are controlled by `--imf-t-time-factor` and
+`--imf-h-time-factor`. Keeping them equal avoids making the `h` derivative much
+sharper than the `t` derivative in the JVP path.
+
+Two extra continuous-time stabilization knobs are enabled by default:
+
+- `--imf-adaln-mod-rms-clip 1.0` caps AdaLN scale / shift / gate modulation RMS.
+  This is a conservative analogue of sCM's normalized adaptive modulation.
+- `--tangent-warmup-steps 10000` linearly warms up the JVP time direction. At
+  convergence this reaches 1, so the final iMF target remains
+  `u + h stopgrad(d/dt u)`.
+
+This implementation does not subtract `E_h(0)` from the `h` embedding and does
+not clip or normalize the `h * d/dt u` target correction by default.

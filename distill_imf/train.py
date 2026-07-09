@@ -357,6 +357,7 @@ def save_checkpoint(
     checkpoint = {
         "model": raw_trainer.model.state_dict(),
         "meanflow_head": raw_trainer.meanflow_head.state_dict(),
+        "meanflow_head_config": raw_trainer.meanflow_head.config(),
         "optimizer_meanflow": optimizer_meanflow.state_dict(),
         "optimizer_ar": optimizer_ar.state_dict(),
         "epoch": epoch,
@@ -393,6 +394,18 @@ def load_resume(
         if key not in checkpoint:
             raise KeyError(f"--resume checkpoint {args.resume} is missing {key}.")
     raw_trainer = get_orig_model(trainer)
+    head_config = checkpoint.get("meanflow_head_config")
+    if head_config is not None:
+        raw_trainer.meanflow_head.set_config(head_config)
+        if ema_trainer is not None:
+            ema_trainer.meanflow_head.set_config(head_config)
+        if teacher_trainer is not None and teacher_trainer is not ema_trainer:
+            teacher_trainer.meanflow_head.set_config(head_config)
+        for key, value in head_config.items():
+            arg_name = f"imf_{key}"
+            if hasattr(args, arg_name):
+                setattr(args, arg_name, value)
+        logger.info(f"Using MeanFlow head config from checkpoint: {head_config}")
     raw_trainer.model.load_state_dict(checkpoint["model"], strict=True)
     raw_trainer.meanflow_head.load_state_dict(
         checkpoint["meanflow_head"], strict=True
@@ -450,7 +463,12 @@ def build_trainer(args, device, logger):
     load_vae_weights(model, args.vae_ckpt, logger)
     freeze_unused_modules(model)
 
-    meanflow_head = MeanFlowHead(model.head).to(device)
+    meanflow_head = MeanFlowHead(
+        model.head,
+        t_time_factor=args.imf_t_time_factor,
+        h_time_factor=args.imf_h_time_factor,
+        adaln_mod_rms_clip=args.imf_adaln_mod_rms_clip,
+    ).to(device)
     requires_grad(meanflow_head, True)
     trainer = SphereARMeanFlowTrainer(
         model=model,
@@ -466,6 +484,7 @@ def build_trainer(args, device, logger):
         class_dropout_prob=args.class_dropout_prob,
         norm_p=args.norm_p,
         norm_eps=args.norm_eps,
+        tangent_warmup_steps=args.tangent_warmup_steps,
     ).to(device)
     freeze_unused_modules(trainer.model)
     return trainer
@@ -510,6 +529,14 @@ def main(args):
         raise ValueError("--ar-lr must be non-negative.")
     if args.ar_update_ratio < 1:
         raise ValueError("--ar-update-ratio must be >= 1.")
+    if args.imf_t_time_factor <= 0.0:
+        raise ValueError("--imf-t-time-factor must be positive.")
+    if args.imf_h_time_factor <= 0.0:
+        raise ValueError("--imf-h-time-factor must be positive.")
+    if args.imf_adaln_mod_rms_clip < 0.0:
+        raise ValueError("--imf-adaln-mod-rms-clip must be >= 0.")
+    if args.tangent_warmup_steps < 0:
+        raise ValueError("--tangent-warmup-steps must be >= 0.")
     if args.teacher_ema_backbone:
         # The teacher only enters the loss through the CFG target (v_c - v_u).
         # Without CFG the target is v_g = noise - x0 (exact, model-free), so the
@@ -550,6 +577,13 @@ def main(args):
         "iMF TTUR: "
         f"meanflow_lr={args.meanflow_lr}, ar_lr={args.ar_lr}, "
         f"ar_update_ratio={args.ar_update_ratio}"
+    )
+    logger.info(
+        "iMF stabilization: "
+        f"t_time_factor={args.imf_t_time_factor}, "
+        f"h_time_factor={args.imf_h_time_factor}, "
+        f"adaln_mod_rms_clip={args.imf_adaln_mod_rms_clip}, "
+        f"tangent_warmup_steps={args.tangent_warmup_steps}"
     )
     logger.info(f"Trainable MeanFlow head params: {count_parameters(meanflow_params):,}")
     logger.info(f"Trainable AR backbone params: {count_parameters(ar_params):,}")
@@ -712,6 +746,11 @@ def main(args):
             collect_metrics = (
                 args.log_every > 0 and (train_steps + 1) % args.log_every == 0
             )
+            tangent_warmup = 1.0
+            if args.tangent_warmup_steps > 0:
+                tangent_warmup = min(
+                    1.0, float(train_steps + 1) / float(args.tangent_warmup_steps)
+                )
 
             for accum_idx, (images, classes) in enumerate(microbatches):
                 sync_gradients = accum_idx == args.grad_accum_steps - 1
@@ -743,6 +782,7 @@ def main(args):
                             ema_head=ema_head,
                             teacher=teacher,
                             log_metrics=collect_metrics,
+                            tangent_warmup=tangent_warmup,
                         )
                     (loss * accum_scale).backward()
                     if collect_metrics:
@@ -948,6 +988,20 @@ if __name__ == "__main__":
     parser.add_argument("--time-logit-std", type=float, default=1.0)
     parser.add_argument("--imf-t-min", type=float, default=0.0)
     parser.add_argument("--imf-t-max", type=float, default=1.0)
+    parser.add_argument("--imf-t-time-factor", type=float, default=8.0)
+    parser.add_argument("--imf-h-time-factor", type=float, default=8.0)
+    parser.add_argument(
+        "--imf-adaln-mod-rms-clip",
+        type=float,
+        default=1.0,
+        help="RMS cap for AdaLN scale/shift/gate modulation. 0 disables.",
+    )
+    parser.add_argument(
+        "--tangent-warmup-steps",
+        type=int,
+        default=10000,
+        help="Linearly warm up the JVP time direction over this many optimizer steps.",
+    )
     parser.add_argument("--data-proportion", type=float, default=0.5)
     parser.add_argument("--cfg-omega", type=float, default=8.0)
     parser.add_argument("--cfg-t-min", type=float, default=0.4)
