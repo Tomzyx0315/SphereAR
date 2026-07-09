@@ -23,7 +23,7 @@
 | 随机种子 | rank 相关 seed | `global_seed * world_size + rank` | SphereAR | 保持各 rank 数据/噪声不同。 |
 | 精度 | 默认 bf16 autocast | `--mixed-precision bf16` | SphereAR + Engineering glue | SphereAR 训练常用混合精度；sCM 论文设置不强绑定这里的 PyTorch dtype。 |
 | batch | 默认 global batch 512 | `--global-batch-size 512`，支持梯度累积 | SphereAR + sCM | SphereAR README 原训练示例使用 512；sCM ImageNet 设置也偏大 batch。 |
-| 日志 | rank 0 写 logger / TensorBoard | `log_every=100`，聚合各 rank metrics | SphereAR + Engineering glue | 训练监控保留 loss、t、guidance、tangent、各 velocity RMS 等 sCD 相关量。 |
+| 日志 | rank 0 写 logger / TensorBoard | `log_every=100`，只在 log step 同步详细 metrics | SphereAR + Engineering glue | 训练监控保留 loss、t、guidance、tangent、各 velocity RMS 等 sCD 相关量；避免每 step `.item()` 造成 GPU/CPU 同步。 |
 
 ## Teacher 与可训练模块
 
@@ -51,7 +51,7 @@
 | Clean latents | clean image 输入 VAE | `teacher.vae.encode(images)` 得到 clean latents | User override + SphereAR | 用户指定 teacher conditioning vector 用 clean output，即 clean image 进 teacher AR backbone。 |
 | Prefix 模式 | 只有 real mode | clean latents 前缀并行送入 frozen AR backbone | User override + SphereAR | 不实现 fake prefix / teacher forcing；不是 `teacher_forced_conditions()` 那类路径。 |
 | 条件并行化 | 一次得到所有位置 condition | `class_tokens + proj_in(clean_latents[:, :-1]) -> layers -> norm -> pos_for_diff` | SphereAR | 与 SphereAR AR backbone 的 token 排列一致，只是训练时用 clean prefix 并行算所有位置。 |
-| Null condition | null class 也走 real prefix | `class_id = teacher.num_classes`，clean prefix 不变 | SphereAR + sCM | CFG teacher velocity 需要 cond/uncond 两个条件；SphereAR 使用额外 null class。 |
+| Null condition | cond/null 合成一个 AR batch | `[class_id, null_class]` 与重复 clean prefix 拼成 `2B` batch，只跑一次 frozen AR backbone | SphereAR + sCM + Engineering glue | CFG teacher velocity 需要 cond/uncond 两个条件；clean prefix 完全相同，所以合并 batch 减少一次完整 AR forward。 |
 | Token 采样 | 默认所有 raster positions | `--token-sample-size 0` 表示全位置；正数为随机子集 | SphereAR + Engineering glue | SphereAR head 是 per-token diffusion head；子采样只是显存优化，不是论文默认。 |
 
 ## sCD 训练目标

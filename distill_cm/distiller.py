@@ -133,6 +133,28 @@ class SphereARSCMDistiller:
         x = teacher.norm(x)
         return x + teacher.pos_for_diff.weight
 
+    @torch.no_grad()
+    def paired_real_prefix_conditions(self, class_id, clean_latents):
+        """One AR pass for conditional and null-class real-prefix conditions."""
+        teacher = self.teacher
+        bsz = class_id.shape[0]
+        null_class = torch.full_like(class_id, teacher.num_classes)
+        paired_class = torch.cat([class_id, null_class], dim=0)
+        class_tokens = teacher.cls_embedding(paired_class).view(
+            2 * bsz, teacher.cls_token_num, -1
+        )
+        prefix_tokens = teacher.proj_in(clean_latents[:, :-1, :])
+        prefix_tokens = torch.cat([prefix_tokens, prefix_tokens], dim=0)
+        x = torch.cat([class_tokens, prefix_tokens], dim=1)
+
+        x = teacher.emb_norm(x)
+        for layer in teacher.layers:
+            x = layer(x, teacher.freqs_cis)
+        x = x[:, -teacher.h * teacher.w :, :]
+        x = teacher.norm(x)
+        x = x + teacher.pos_for_diff.weight
+        return x[:bsz], x[bsz:]
+
     @staticmethod
     def select_positions(clean_latents, conds, position_indices=None):
         bsz, seq_len, latent_dim = clean_latents.shape
@@ -222,9 +244,9 @@ class SphereARSCMDistiller:
         log_metrics=False,
     ):
         bsz, seq_len, latent_dim = clean_latents.shape
-        conds = self.real_prefix_conditions(class_id, clean_latents)
-        null_class = torch.full_like(class_id, self.teacher.num_classes)
-        uncond_conds = self.real_prefix_conditions(null_class, clean_latents)
+        conds, uncond_conds = self.paired_real_prefix_conditions(
+            class_id, clean_latents
+        )
         x0, cond, positions = self.select_positions(
             clean_latents, conds, position_indices
         )

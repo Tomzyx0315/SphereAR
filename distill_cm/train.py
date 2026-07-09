@@ -514,6 +514,8 @@ def main(args):
             )
         epoch_steps = completed_steps_in_epoch
         while epoch_steps < steps_per_epoch and train_steps < max_steps:
+            next_train_step = train_steps + 1
+            should_log_step = args.log_every > 0 and next_train_step % args.log_every == 0
             microbatches = []
             for _ in range(args.grad_accum_steps):
                 try:
@@ -545,18 +547,24 @@ def main(args):
                             classes,
                             position_indices=position_indices,
                             train_step=train_steps,
-                            log_metrics=True,
+                            log_metrics=should_log_step,
                         )
                     (loss * accum_scale).backward()
                     for key, value in logs.items():
                         if torch.is_tensor(value):
-                            value = value.detach().float().item()
-                        step_logs[key] = step_logs.get(key, 0.0) + float(value)
+                            value = value.detach().float()
+                        step_logs[key] = step_logs.get(key, 0.0) + value
 
             params = [p for p in scm_modules.parameters() if p.requires_grad]
-            gnorm = grad_norm(params, device)
             if args.max_grad_norm > 0:
-                torch.nn.utils.clip_grad_norm_(params, args.max_grad_norm)
+                clipped_norm = torch.nn.utils.clip_grad_norm_(params, args.max_grad_norm)
+            else:
+                clipped_norm = None
+            if should_log_step:
+                if clipped_norm is not None:
+                    gnorm = clipped_norm.detach().float()
+                else:
+                    gnorm = grad_norm(params, device)
             cur_lr = adjust_learning_rate(args, train_steps, max_steps, optimizer)
             optimizer.step()
             update_target_head(
@@ -568,14 +576,15 @@ def main(args):
             step_logs = {
                 key: value / args.grad_accum_steps for key, value in step_logs.items()
             }
-            step_logs["grad_norm"] = float(gnorm.detach().float())
-            step_logs["lr"] = float(cur_lr)
-            update_running(running, counts, step_logs)
+            if should_log_step:
+                step_logs["grad_norm"] = gnorm
+                step_logs["lr"] = torch.tensor(cur_lr, device=device)
+                update_running(running, counts, step_logs)
             log_count += 1
             train_steps += 1
             epoch_steps += 1
 
-            if train_steps % args.log_every == 0:
+            if should_log_step:
                 torch.cuda.synchronize()
                 elapsed = time.time() - start_time
                 steps_per_sec = log_count / max(elapsed, 1e-6)
