@@ -65,10 +65,10 @@
 | CFG 训练 | guidance scale 随机采样 | `s ~ Uniform(1, 2)` | sCM + User override | sCM ImageNet CFG 蒸馏设置；teacher raw CFG velocity 为 `uncond + s * (cond - uncond)`。 |
 | Student 输出 | velocity-like `F_theta` | head 预测和 teacher 同维度 velocity | SphereAR -> sCM | 为了兼容 SphereAR diffusion head 接口，同时构造 consistency map。 |
 | Consistency map | 线性 flow 版本 | `f_theta(x_t,t,c,s)=x_t+(1-t)F_theta(x_t,t,c,s)` | sCM -> SphereAR | 对应 SphereAR 线性路径：在 `t=1` 时输出应接近 clean latent。 |
-| Target tangent | 用 JVP 算目标切向 | `torch.func.jvp(target_fn, (x_t,t), (teacher_velocity, 1))` | sCM -> SphereAR | sCD Algorithm 1 的连续时间 tangent/JVP 思路；方向场换成 raw teacher velocity。 |
+| Target tangent | 用缩放后的 JVP 算目标切向 | `torch.func.jvp(F^-, (x_t,t), ((1-t)teacher_velocity, 1-t))` | sCM -> SphereAR | 等价于 `df^-/dt=v_T-F^-+(1-t)dF^-/dt`，并把 `(1-t)` 提前放进 JVP tangent，贴近 sCM 的 JVP rearrangement 稳定化思路。 |
 | Tangent warmup | 前 10k step warmup | `warmup_ratio=min(step/10000,1)` | sCM | 用户要求实现 sCM trick。 |
-| Prior weighting | 默认 linear 迁移版 | `g = -t * df^-/dt` | sCM -> SphereAR | sCM TrigFlow prior 是 `1/(sigma_d tan(angle))`；线性路径下 `tan=(1-t)/t`，并因 SphereAR consistency map 符号相反取负号。此项是推导型设计。 |
-| Prior ablation | 可关闭 prior weighting | `--prior-weighting none` 使用 `g=-(1-t)df^-/dt` | Engineering glue | 因用户说 prior weighting 需要想清楚，保留开关便于实验。 |
+| Prior weighting | 默认 linear 迁移版 | `g = t * df^-/dt` | sCM -> SphereAR | sCM TrigFlow prior 是 `1/(sigma_d tan(angle))`；线性路径下 `tan=(1-t)/t`。SphereAR 的 `t` 是 noise-to-data，和 sCM data-to-noise 时间方向相反，所以这里使用正号。 |
+| Prior ablation | 可关闭 prior weighting | `--prior-weighting none` 使用 `g=(1-t)df^-/dt` | Engineering glue | 因用户说 prior weighting 需要想清楚，保留开关便于实验。 |
 | Tangent normalization | 默认 normalize | `g / (||g|| + 0.1)` | sCM | 用户要求；`0.1` 对应 sCM tangent norm 常用设置。 |
 | Tangent clip | 可选 clip | `--tangent-norm clip --tangent-clip 1.0` | sCM / Engineering glue | 作为 ablation，不是默认。 |
 | Loss | adaptive weighted MSE | `exp(w(t))*||F_theta-F^- - g||^2/D - w(t)` | sCM -> SphereAR | 训练的是 student velocity output；weighting 网络也一起训练。 |
@@ -105,11 +105,11 @@
 | --- | --- | --- | --- |
 | SphereAR linear path | `x_t=(1-t)z+t x0`，teacher raw velocity `v_T=dx_t/dt` | SphereAR + User override | SphereAR diffusion head 原训练就是线性 path；用户要求不做 TrigFlow、不用 Euler-Maruyama drift。 |
 | Student consistency map | `f_theta=x_t+(1-t)F_theta(x_t,t,c,s)` | sCM -> SphereAR | 对线性 path，`t=0` 是噪声端，`t=1` 是 clean latent 端；令 clean 输出由 `x+(1-t)F` 给出，采样时一步从 `t=0` 到 clean。 |
-| Target tangent | `df^-/dt = v_T - F^- + (1-t) dF^-/dt` | sCM -> SphereAR | 对 `f^-=x+(1-t)F^-` 沿 `(dx/dt,dt/dt)=(v_T,1)` 求 JVP。代码用 `torch.func.jvp` 算完整项。 |
-| Tangent warmup | `df_warm = v_T - F^- + r[(df^-/dt)-(v_T-F^-)]`，`r=min(step/10000,1)` | sCM | sCM Algorithm 1 只逐渐打开 JVP/time-derivative 部分；早期先用稳定的 `v_T-F^-`。 |
-| 无 prior 的 correction | `g=-(1-t) df_warm` | continuous-time CM -> SphereAR | CM 梯度项是 `∇f_theta^T df^-/dt`；这里 `∇f_theta=(1-t)∇F_theta`。MSE 写成 `||F_theta-F^- - g||^2` 时，梯度匹配要求 `-g=(1-t)df^-/dt`。 |
+| Target tangent | `df^-/dt = v_T - F^- + (1-t) dF^-/dt` | sCM -> SphereAR | 对 `f^-=x+(1-t)F^-` 沿 `(dx/dt,dt/dt)=(v_T,1)` 求导。代码等价地对 `F^-` 做 JVP，tangent 为 `((1-t)v_T,1-t)`，避免未缩放的 `dF/dt` 中间量。 |
+| Tangent warmup | `df_warm = v_T - F^- + r(1-t)dF^-/dt`，`r=min(step/10000,1)` | sCM -> SphereAR | sCM Algorithm 1 逐渐打开 JVP/time-derivative 部分；早期先用稳定的 `v_T-F^-`。 |
+| 无 prior 的 correction | `g=(1-t) df_warm` | continuous-time CM -> SphereAR | CM 原时间是 data-to-noise，而 SphereAR `t` 是 noise-to-data。把时间反向后，MSE 写成 `||F_theta-F^- - g||^2` 时梯度匹配要求 `g=(1-t)df^-/dt`。 |
 | sCM prior 迁移 | `p(t)=1/tan(angle)`，SphereAR 中 `tan(angle)=(1-t)/t` | sCM -> SphereAR | sCM 的 prior 是 `1/(sigma_d tan(angle))`。SphereAR VAE latent 已 normalize，当前取 `sigma_d≈1`；线性 path 的 noise/data 比是 `(1-t)/t`。 |
-| 默认 correction | `g=-t df_warm` | sCM -> SphereAR | 加 prior 后 coefficient 是 `p(t)(1-t)=t`。负号来自 SphereAR `f=x+(1-t)F` 的 `+∇F`，而 TrigFlow `f=cos(t)x-sin(t)sigma_d F` 对 network 输出是负号。 |
+| 默认 correction | `g=t df_warm` | sCM -> SphereAR | 加 prior 后 coefficient 是 `p(t)(1-t)=t`。正号来自 SphereAR noise-to-data 时间方向；这是当前实现里最重要的 SphereAR 线性时间迁移点。 |
 | Tangent normalization | `g <- g/(||g||_2+c)`，`c=0.1` | sCM | 按 sCM Algorithm 1，在 prior/warmup 得到 `g` 后归一化。当前 norm 是每个 latent token 的 feature 维 L2 norm，不归一化 teacher velocity 或 MSE residual。 |
 | Adaptive weighted MSE | `L=exp(w_phi(t))*||F_theta-F^- - g||^2/D - w_phi(t)` | sCM | 这是 sCM Eq. 8 / Algorithm 1 的 adaptive weighting：`w_phi` 是可学习 log precision，不是手工 time weight。固定 residual 时最优满足 `exp(w_phi)≈D/||residual||^2`，减少不同 time 的 loss 尺度差。 |
 | 实现中的保护 | `log_weight` clamp 到 `[-10,10]`，prior 可设 `none` | Engineering glue | clamp 防止 early training 权重爆炸；`--prior-weighting none` 保留给 ablation，因为 linear-flow prior 是迁移推导，不是论文直接覆盖的设置。 |

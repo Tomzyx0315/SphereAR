@@ -168,38 +168,36 @@ class SphereARSCMDistiller:
     ):
         target_head = self.target_head
 
-        def target_fn(x_arg, t_arg):
-            target_velocity = target_head(
+        beta = (1.0 - t).to(dtype=x_t.dtype)
+
+        def target_velocity_fn(x_arg, t_arg):
+            return target_head(
                 x_arg,
                 t_arg,
                 cond,
                 guidance_scale=guidance_scale,
             )
-            beta = (1.0 - t_arg).view(-1, 1).to(dtype=x_arg.dtype)
-            output = x_arg + beta * target_velocity
-            return output, target_velocity
 
-        target_output, full_tangent, target_velocity = torch.func.jvp(
-            target_fn,
+        target_velocity, scaled_velocity_tangent = torch.func.jvp(
+            target_velocity_fn,
             (x_t, t),
-            (teacher_velocity, torch.ones_like(t)),
-            has_aux=True,
+            (beta.view(-1, 1) * teacher_velocity, beta),
         )
-        del target_output
         stable_tangent = teacher_velocity - target_velocity
-        tangent = stable_tangent + warmup_ratio * (full_tangent - stable_tangent)
+        full_tangent = stable_tangent + scaled_velocity_tangent
+        tangent = stable_tangent + warmup_ratio * scaled_velocity_tangent
         if self.prior_weighting == "linear":
             # Linear-flow counterpart of sCM's prior 1 / (sigma_d tan(angle)):
             # tan(angle)=(1-t)/t, so the output-space coefficient changes from
-            # (1-t) to t for SphereAR's data-time coordinate. SphereAR's
-            # f=x+(1-t)F has the opposite network-output sign from TrigFlow's
-            # f=cos(t)x-sin(t)sigma_d F, so the MSE correction is negated.
+            # (1-t) to t for SphereAR's data-time coordinate. SphereAR's t runs
+            # from noise to data, opposite to the sCM data-to-noise time, so the
+            # current data-time tangent must be used with a positive correction.
             tangent_coeff = t.view(-1, 1).to(dtype=tangent.dtype)
         elif self.prior_weighting == "none":
             tangent_coeff = (1.0 - t).view(-1, 1).to(dtype=tangent.dtype)
         else:
             raise ValueError(f"Unknown prior weighting mode: {self.prior_weighting}")
-        g = -tangent_coeff * tangent
+        g = tangent_coeff * tangent
         if self.tangent_norm == "normalize":
             g = g / (g.norm(dim=1, keepdim=True) + self.tangent_norm_eps)
         elif self.tangent_norm == "clip":
