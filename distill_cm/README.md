@@ -33,15 +33,13 @@ torchrun --nproc_per_node=8 distill_cm/train.py \
   --tangent-norm normalize \
   --tangent-norm-eps 0.1 \
   --tangent-warmup-steps 10000 \
-  --train-guidance-min 1.0 \
-  --train-guidance-max 2.0 \
+  --guidance-mode fixed \
+  --fixed-guidance-scale 2.0 \
   --head-time-factor 8.0 \
   --token-sample-size 0 \
   --aug-ratio 0.0 \
   --preview-every 1000 \
   --preview-num 16 \
-  --preview-cfg-scale 2.0 \
-  --preview-cfg-schedule linear \
   --preview-sampling-steps 2 \
   --preview-mid-t 0.33729546931572085 \
   --mixed-precision bf16
@@ -82,12 +80,10 @@ torchrun --nproc_per_node=8 distill_cm/sample_ddp.py \
   --latent-dim 16 \
   --per-proc-batch-size 256 \
   --num-fid-samples 50000 \
-  --cfg-scale 2.0 \
-  --cfg-schedule linear \
   --sampling-steps 2 \
   --mid-t 0.33729546931572085 \
   --mixed-precision bf16 \
   --to-npz
 ```
 
-去掉 `--to-npz` 会保留 PNG 文件夹；保留 `--to-npz` 会生成 `.npz`，默认删除中间 PNG，除非再加 `--keep-pngs`。
+fixed-guidance checkpoint 的采样会使用训练时保存的固定 CFG scale，`sample_ddp.py` 里的 `--cfg-scale` / `--cfg-schedule` 只对 flexible-guidance checkpoint 生效。去掉 `--to-npz` 会保留 PNG 文件夹；保留 `--to-npz` 会生成 `.npz`，默认删除中间 PNG，除非再加 `--keep-pngs`。

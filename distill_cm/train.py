@@ -293,10 +293,24 @@ def save_checkpoint(args, epoch, step, scm_modules, target_head, optimizer, logg
     logger.info(f"Saved sCD checkpoint to {path}")
 
 
+def checkpoint_arg(checkpoint, name, default):
+    ckpt_args = checkpoint.get("args", None)
+    if ckpt_args is not None and hasattr(ckpt_args, name):
+        return getattr(ckpt_args, name)
+    return default
+
+
 def load_resume(args, scm_modules, target_head, optimizer, logger):
     if not args.resume:
         return 0, 0
     checkpoint = torch.load(args.resume, map_location="cpu", weights_only=False)
+    checkpoint_guidance_mode = checkpoint_arg(checkpoint, "guidance_mode", "flexible")
+    if checkpoint_guidance_mode != args.guidance_mode:
+        raise ValueError(
+            "Cannot resume checkpoint with guidance_mode="
+            f"{checkpoint_guidance_mode!r} using current guidance_mode="
+            f"{args.guidance_mode!r}."
+        )
     raw_modules = unwrap_model(scm_modules)
     raw_modules.head.load_state_dict(checkpoint["scm_head"], strict=True)
     raw_modules.weighting.load_state_dict(checkpoint["weighting"], strict=True)
@@ -342,6 +356,7 @@ def build_modules(args, teacher, device):
         time_factor=args.head_time_factor,
         guidance_embedding_size=args.guidance_embedding_size,
         guidance_time_factor=args.guidance_time_factor,
+        use_guidance_embedding=args.guidance_mode == "flexible",
         adaptive_double_norm=not args.no_adaptive_double_norm,
     ).to(device)
     weighting = AdaptiveWeighting(
@@ -356,6 +371,7 @@ def build_modules(args, teacher, device):
         time_factor=args.head_time_factor,
         guidance_embedding_size=args.guidance_embedding_size,
         guidance_time_factor=args.guidance_time_factor,
+        use_guidance_embedding=args.guidance_mode == "flexible",
         adaptive_double_norm=not args.no_adaptive_double_norm,
     ).to(device)
     target_head.load_state_dict(head.state_dict(), strict=True)
@@ -394,6 +410,10 @@ def main(args):
     logger.info(args)
     logger.info("prefix mode: real (clean image latents only)")
     logger.info("student head init: random")
+    logger.info(
+        f"guidance mode: {args.guidance_mode}; "
+        f"fixed guidance scale: {args.fixed_guidance_scale}"
+    )
     logger.info(f"torch.compile enabled: {args.compile_model}")
 
     if args.grad_accum_steps < 1:
@@ -472,6 +492,8 @@ def main(args):
         target_head=target_head,
         cfg_scale=args.cfg_scale,
         cfg_schedule=args.cfg_schedule,
+        guidance_mode=args.guidance_mode,
+        fixed_guidance_scale=args.fixed_guidance_scale,
         train_guidance_min=args.train_guidance_min,
         train_guidance_max=args.train_guidance_max,
         proposal_mean=args.proposal_mean,
@@ -708,6 +730,19 @@ if __name__ == "__main__":
         type=str,
         default="linear",
         choices=["linear", "constant"],
+    )
+    parser.add_argument(
+        "--guidance-mode",
+        type=str,
+        default="fixed",
+        choices=["fixed", "flexible"],
+        help="fixed removes student CFG embedding; flexible conditions the head on CFG scale.",
+    )
+    parser.add_argument(
+        "--fixed-guidance-scale",
+        type=float,
+        default=2.0,
+        help="Teacher CFG scale used when --guidance-mode fixed.",
     )
     parser.add_argument("--train-guidance-min", type=float, default=1.0)
     parser.add_argument("--train-guidance-max", type=float, default=2.0)

@@ -104,6 +104,7 @@ class StabilizedMlpEncoder(nn.Module):
         time_factor=8.0,
         guidance_embedding_size=256,
         guidance_time_factor=8.0,
+        use_guidance_embedding=True,
         adaptive_double_norm=True,
     ):
         super().__init__()
@@ -113,14 +114,18 @@ class StabilizedMlpEncoder(nn.Module):
         self.out_channels = in_channels
         self.num_res_blocks = num_res_blocks
         self.grad_checkpointing = grad_checkpointing
+        self.use_guidance_embedding = use_guidance_embedding
         self.adaptive_double_norm = adaptive_double_norm
 
         self.time_embed = ScalarEmbedder(model_channels, time_factor=time_factor)
-        self.guidance_embed = ScalarEmbedder(
-            model_channels,
-            frequency_embedding_size=guidance_embedding_size,
-            time_factor=guidance_time_factor,
-        )
+        if use_guidance_embedding:
+            self.guidance_embed = ScalarEmbedder(
+                model_channels,
+                frequency_embedding_size=guidance_embedding_size,
+                time_factor=guidance_time_factor,
+            )
+        else:
+            self.guidance_embed = None
         self.cond_embed = nn.Linear(z_channels, model_channels)
 
         self.input_proj = nn.Linear(in_channels, model_channels)
@@ -162,8 +167,9 @@ class StabilizedMlpEncoder(nn.Module):
 
         nn.init.normal_(self.time_embed.mlp[0].weight, std=0.02)
         nn.init.normal_(self.time_embed.mlp[2].weight, std=0.02)
-        nn.init.normal_(self.guidance_embed.mlp[0].weight, std=0.02)
-        nn.init.normal_(self.guidance_embed.mlp[2].weight, std=0.02)
+        if self.guidance_embed is not None:
+            nn.init.normal_(self.guidance_embed.mlp[0].weight, std=0.02)
+            nn.init.normal_(self.guidance_embed.mlp[2].weight, std=0.02)
 
         for block in self.ada_ln_blocks:
             nn.init.constant_(block.weight, 0)
@@ -177,14 +183,17 @@ class StabilizedMlpEncoder(nn.Module):
     def forward(self, x, t, c, guidance_scale=None):
         batch_size = x.shape[0]
         t = _prepare_scalar(t, batch_size, x.device)
-        guidance_scale = _prepare_scalar(guidance_scale, batch_size, x.device)
 
         x = self.input_proj(x)
         t = self.time_embed(t)
-        s = self.guidance_embed(guidance_scale)
         c = self.cond_embed(c)
+        if self.guidance_embed is not None:
+            guidance_scale = _prepare_scalar(guidance_scale, batch_size, x.device)
+            s = self.guidance_embed(guidance_scale)
+            y = F.silu(t + s + c)
+        else:
+            y = F.silu(t + c)
 
-        y = F.silu(t + s + c)
         scale, shift, gate = self.ada_ln_blocks[0](y).chunk(3, dim=-1)
         if self.grad_checkpointing and self.training:
             for i, block in enumerate(self.res_blocks):
@@ -207,9 +216,9 @@ class LinearFlowConsistencyHead(nn.Module):
 
     SphereAR's teacher head is trained with ``x_t = (1 - t) noise + t x_0``
     and predicts ``dx_t / dt``. The student is trained from scratch by default,
-    with a low-scale time embedding, guidance-scale conditioning, and adaptive
-    double normalization. Its consistency map is
-    ``f(x_t, t, c, s) = x_t + (1 - t) F(x_t, t, c, s)``.
+    with a low-scale time embedding and adaptive double normalization. Flexible
+    CFG mode adds guidance-scale conditioning; fixed CFG mode omits that
+    embedding. Its consistency map is ``f = x_t + (1 - t) F``.
     """
 
     def __init__(
@@ -218,6 +227,7 @@ class LinearFlowConsistencyHead(nn.Module):
         time_factor=8.0,
         guidance_embedding_size=256,
         guidance_time_factor=8.0,
+        use_guidance_embedding=True,
         adaptive_double_norm=True,
     ):
         super().__init__()
@@ -233,6 +243,7 @@ class LinearFlowConsistencyHead(nn.Module):
             time_factor=time_factor,
             guidance_embedding_size=guidance_embedding_size,
             guidance_time_factor=guidance_time_factor,
+            use_guidance_embedding=use_guidance_embedding,
             adaptive_double_norm=adaptive_double_norm,
         )
 

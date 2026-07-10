@@ -83,6 +83,9 @@ def checkpoint_arg(checkpoint, name, default):
 
 
 def build_scm_modules(teacher, checkpoint, device):
+    guidance_mode = checkpoint_arg(checkpoint, "guidance_mode", "flexible")
+    if guidance_mode not in ("fixed", "flexible"):
+        raise ValueError(f"Unknown checkpoint guidance_mode: {guidance_mode}")
     head = LinearFlowConsistencyHead(
         teacher.head,
         time_factor=checkpoint_arg(checkpoint, "head_time_factor", 8.0),
@@ -92,6 +95,7 @@ def build_scm_modules(teacher, checkpoint, device):
             256,
         ),
         guidance_time_factor=checkpoint_arg(checkpoint, "guidance_time_factor", 8.0),
+        use_guidance_embedding=guidance_mode == "flexible",
         adaptive_double_norm=not checkpoint_arg(
             checkpoint,
             "no_adaptive_double_norm",
@@ -124,26 +128,44 @@ def main(args):
     teacher = load_teacher(args, device)
     checkpoint = torch.load(args.distill_ckpt, map_location="cpu", weights_only=False)
     scm_modules = build_scm_modules(teacher, checkpoint, device)
-    cfg_scale = args.cfg_scale
-    cfg_schedule = args.cfg_schedule
+    guidance_mode = checkpoint_arg(checkpoint, "guidance_mode", "flexible")
+    fixed_guidance_scale = checkpoint_arg(checkpoint, "fixed_guidance_scale", 2.0)
+    if guidance_mode == "fixed":
+        cfg_scale = fixed_guidance_scale
+        cfg_schedule = "fixed"
+    else:
+        cfg_scale = args.cfg_scale
+        cfg_schedule = args.cfg_schedule
     if rank == 0:
-        print(
-            f"Sampling sCD checkpoint with cfg_scale={cfg_scale}, "
-            f"cfg_schedule={cfg_schedule}, sampling_steps={args.sampling_steps}, "
-            f"mid_t={args.mid_t}"
-        )
+        if guidance_mode == "fixed":
+            print(
+                "Sampling fixed-guidance sCD checkpoint with "
+                f"fixed_guidance_scale={fixed_guidance_scale}; "
+                "--cfg-scale/--cfg-schedule are ignored."
+            )
+        else:
+            print(
+                f"Sampling sCD checkpoint with cfg_scale={cfg_scale}, "
+                f"cfg_schedule={cfg_schedule}, sampling_steps={args.sampling_steps}, "
+                f"mid_t={args.mid_t}"
+            )
 
     distiller = SphereARSCMDistiller(
         teacher=teacher,
         scm_modules=scm_modules,
         target_head=scm_modules.head,
         cfg_scale=cfg_scale,
-        cfg_schedule=cfg_schedule,
+        cfg_schedule=args.cfg_schedule,
+        guidance_mode=guidance_mode,
+        fixed_guidance_scale=fixed_guidance_scale,
     )
 
     model_string_name = args.model.replace("/", "-")
     ckpt_string_name = checkpoint_string(args.distill_ckpt)
-    cfg_tag = f"cfg-{cfg_scale}-{cfg_schedule}-" if cfg_scale > 1.0 else ""
+    if guidance_mode == "fixed":
+        cfg_tag = f"fixedcfg-{fixed_guidance_scale}-"
+    else:
+        cfg_tag = f"cfg-{cfg_scale}-{cfg_schedule}-" if cfg_scale > 1.0 else ""
     folder_name = (
         f"{model_string_name}-scd-{ckpt_string_name}-size-{args.image_size}-"
         f"{cfg_tag}seed-{args.seed}-n-{args.num_fid_samples}"

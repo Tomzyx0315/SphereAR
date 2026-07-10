@@ -34,7 +34,7 @@
 | Student head 初始化 | 从头随机初始化 | 不从 teacher diffusion head resume | User override | sCM 论文中可从 teacher/EMA 初始化 CM；用户明确要求 student head 从头训。 |
 | Student 架构骨架 | 复用 teacher head 维度 | 输入维度、hidden channels、res block 数、条件维度从 `teacher.head.net` 读取 | SphereAR -> sCM | 保证 head 能接 SphereAR latent token 和 AR condition；内部模块换成 sCM 稳定化 head。 |
 | 时间 embedding | `time_factor=8` | `--head-time-factor 8.0` | sCM + User override | 用户要求使用 sCM trick，不做 TrigFlow；保留稳定低频时间条件。 |
-| Guidance embedding | 显式嵌入 CFG scale | `guidance_embedding_size=256`，`guidance_time_factor=8` | sCM | sCM 的 CFG 训练需要模型感知 guidance scale。 |
+| Guidance mode | 默认固定 CFG scale | `--guidance-mode fixed --fixed-guidance-scale 2.0`，student head 不创建 `guidance_embed` | User override + sCM ablation | 用户决定关闭 flexible CFG；teacher target 仍用固定 CFG velocity，但 student 只学习这个固定 guidance 下的 head。`flexible` 模式保留作兼容/对照。 |
 | Adaptive double norm | 默认开启 | `AdaptiveDoubleNormResBlock/FinalLayer` 中对 scale/shift 做 pixel norm | sCM | 用户要求实现；可用 `--no-adaptive-double-norm` 关闭做 ablation。 |
 | Target head | stopgrad target | 独立 target head 初始化为 online head；默认 `target_ema=0` | sCM -> Engineering glue | sCD 需要 `theta-` / stopgrad 目标。默认 0 最接近 same-step stopgrad；EMA 只是可选工程开关。 |
 | Adaptive weighting | 训练 log-weight 网络 | `AdaptiveWeighting(t)` 输出 `log_weight` | sCM | 对应 sCM 的 adaptive weighting objective。 |
@@ -62,9 +62,9 @@
 | Teacher 目标类型 | raw teacher velocity | 直接调用 `teacher.head.net(x_t, t, cond)` | SphereAR + User override | 不使用 SphereAR sampling 里的 Euler-Maruyama score/drift 修正。 |
 | Time proposal | sCM 推荐 proposal | `log_tan ~ N(-0.8, 1.6^2)`，`t = sigmoid(-log_tan)` | sCM -> SphereAR | 用户澄清 proposal 用 sCM 推荐值。映射使用 SphereAR 线性路径的 `tan(angle)=(1-t)/t`。 |
 | Time clamp | 避开端点 | 默认 `t in [1e-4, 1-1e-4]` | Engineering glue | 防止端点处 JVP/权重/采样数值问题。 |
-| CFG 训练 | guidance scale 随机采样 | `s ~ Uniform(1, 2)` | sCM + User override | sCM ImageNet CFG 蒸馏设置；teacher raw CFG velocity 为 `uncond + s * (cond - uncond)`。 |
+| CFG 训练 | 固定 guidance scale | 默认 `s=2.0`；flexible ablation 可设 `s ~ Uniform(train_guidance_min, train_guidance_max)` | User override + sCM | 默认 teacher raw CFG velocity 为 `uncond + 2*(cond - uncond)`；student/target head 不接收 CFG scale 输入。 |
 | Student 输出 | velocity-like `F_theta` | head 预测和 teacher 同维度 velocity | SphereAR -> sCM | 为了兼容 SphereAR diffusion head 接口，同时构造 consistency map。 |
-| Consistency map | 线性 flow 版本 | `f_theta(x_t,t,c,s)=x_t+(1-t)F_theta(x_t,t,c,s)` | sCM -> SphereAR | 对应 SphereAR 线性路径：在 `t=1` 时输出应接近 clean latent。 |
+| Consistency map | 线性 flow 版本 | fixed 默认 `f_theta(x_t,t,c)=x_t+(1-t)F_theta(x_t,t,c)`；flexible 为 `f_theta(x_t,t,c,s)` | sCM -> SphereAR | 对应 SphereAR 线性路径：在 `t=1` 时输出应接近 clean latent。 |
 | Target tangent | 用缩放后的 JVP 算目标切向 | `torch.func.jvp(F^-, (x_t,t), ((1-t)teacher_velocity, 1-t))` | sCM -> SphereAR | 等价于 `df^-/dt=v_T-F^-+(1-t)dF^-/dt`，并把 `(1-t)` 提前放进 JVP tangent，贴近 sCM 的 JVP rearrangement 稳定化思路。 |
 | Tangent warmup | 前 10k step warmup | `warmup_ratio=min(step/10000,1)` | sCM | 用户要求实现 sCM trick。 |
 | Prior weighting | 默认 linear 迁移版 | `g = t * df^-/dt` | sCM -> SphereAR | sCM TrigFlow prior 是 `1/(sigma_d tan(angle))`；线性路径下 `tan=(1-t)/t`。SphereAR 的 `t` 是 noise-to-data，和 sCM data-to-noise 时间方向相反，所以这里使用正号。 |
@@ -86,7 +86,7 @@
 | Resume | 只 resume distill state | `--resume` 加载 sCM modules、target、optimizer、epoch/step | Engineering glue | 不从 teacher diffusion head 初始化；resume 只用于继续已有 distill run。 |
 | 训练评估 | 不测 FID | 训练中没有 FID 调用 | User override | 用户要求训练时不测 FID，只周期性采样例图。 |
 | Preview 触发 | rank 0 周期保存样例 | `--preview-every 1000`，`--preview-num 16` | User override + Engineering glue | 所有 rank barrier；rank 0 生成 PNG 和 `grid.png`。 |
-| Preview CFG | 默认打开轻量 CFG | `--preview-cfg-scale 2.0`，`--preview-cfg-schedule linear` | User override + SphereAR | 用户要求 preview 默认 CFG 为 2.0，schedule 用 SphereAR 原采样支持的 linear 形式。 |
+| Preview CFG | fixed checkpoint 使用内置 CFG | fixed 默认忽略 preview CFG schedule，使用 `fixed_guidance_scale=2.0` | User override + SphereAR | student head 已经内置固定 CFG，preview 不再后验调 guidance；flexible checkpoint 仍可用 `--preview-cfg-scale` / schedule。 |
 | Preview seed | step 相关固定随机性 | `preview_seed + step` | Engineering glue | 让不同 step 样例不同，同时可复现。 |
 
 ## 三个 loss/trick 的具体选择
@@ -122,7 +122,7 @@
 | 类别 | 随机 class label | `torch.randint(0, num_classes)` | SphereAR | 与 SphereAR class-conditional 采样接口一致。 |
 | AR 生成 | 逐位置自回归 | 使用 teacher frozen AR backbone 和 KV cache | SphereAR | Head 被蒸馏成 CM，但 raster token 仍按 SphereAR AR 顺序生成。 |
 | 条件向量 | 采样时用已生成 prefix | 第 0 位置用 class tokens，之后用上一 token 的 `proj_in(last_pred)` | SphereAR | preview 是实际生成流程，不是 clean-prefix 训练模式。 |
-| CFG schedule | preview 默认 linear CFG | 默认 `cfg_scale=2.0`，`cfg_schedule=linear` | User override + SphereAR + sCM | SphereAR 原采样支持线性 CFG；sCM head 支持 guidance scale conditioning。Preview schedule 单独传入，不依赖训练 `cfg_schedule` 是否被改。 |
+| CFG schedule | fixed checkpoint 不使用 schedule | fixed 模式每个 token 都用训练固定 `s=2.0`；flexible 模式才用 `cfg_scale/schedule` | User override + SphereAR + sCM | 关闭 flexible CFG 后，采样 CFG 不再是可调条件。 |
 | 初始噪声 | 每个 token 从标准高斯开始 | `noise ~ N(0,I)` | SphereAR + CM | 一步 consistency sampling 从最大噪声端开始。 |
 | 一步 sampler | 直接 consistency output | `pred = x + (1-t)F(x,t)` at `t=0` | sCM -> SphereAR | 线性路径下 `t=0` 是 pure noise，输出 clean latent 估计。 |
 | 两步 sampler | denoise -> re-noise -> denoise | 先一步预测，再把预测 re-noise 到 `mid_t`，再输出一次 | CM / sCM -> SphereAR | sCM 采用 Song et al. two-step consistency sampler；这里用 SphereAR 线性 noising path。 |
@@ -151,5 +151,5 @@
 | `target_ema=0` | same-step stopgrad | sCD 算法强调 stopgrad target；EMA 可能更稳但会偏离默认推导。 | 试 `0`、`0.999`、`0.9999`。 |
 | token 子采样 | 默认全 token | 正数子采样是显存优化，会改变每 step 的 token 覆盖和梯度噪声。 | 只有显存不够时再开，记录 sample size。 |
 | bf16 训练 | 默认 bf16 | SphereAR 环境友好，但 sCM 论文设置和硬件可能不同。 | 若 loss/JVP 不稳，试 `--mixed-precision none`。 |
-| preview CFG | 默认 2.0 linear | 这是用户指定的 preview 默认值；是否是最优采样 CFG 仍需看图/FID。 | 固定 seeds 比较 `preview-cfg-scale` 1、2、4 左右。 |
+| fixed CFG scale | 默认 2.0 | 这是用户指定的固定 teacher CFG target；不是 sCM flexible CFG 默认。 | 对比 `fixed_guidance_scale` 1.5、2.0、3.0。 |
 | two-step mid time | 0.33729546931572085 | 来自 angle matching，不是线性 flow 下重新搜索得到。 | 以 preview/FID 后验搜索 `mid_t`。 |

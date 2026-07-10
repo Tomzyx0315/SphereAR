@@ -23,6 +23,8 @@ class SphereARSCMDistiller:
         target_head,
         cfg_scale=1.0,
         cfg_schedule="linear",
+        guidance_mode="fixed",
+        fixed_guidance_scale=2.0,
         train_guidance_min=1.0,
         train_guidance_max=2.0,
         proposal_mean=-0.8,
@@ -40,6 +42,8 @@ class SphereARSCMDistiller:
         self.target_head = target_head
         self.cfg_scale = cfg_scale
         self.cfg_schedule = cfg_schedule
+        self.guidance_mode = guidance_mode
+        self.fixed_guidance_scale = fixed_guidance_scale
         self.train_guidance_min = train_guidance_min
         self.train_guidance_max = train_guidance_max
         self.proposal_mean = proposal_mean
@@ -51,6 +55,10 @@ class SphereARSCMDistiller:
         self.tangent_norm_eps = tangent_norm_eps
         self.tangent_clip = tangent_clip
         self.tangent_warmup_steps = tangent_warmup_steps
+        if self.guidance_mode not in ("fixed", "flexible"):
+            raise ValueError(f"Unknown guidance mode: {self.guidance_mode}")
+        if self.fixed_guidance_scale <= 0:
+            raise ValueError("--fixed-guidance-scale must be positive.")
 
     @property
     def device(self):
@@ -65,6 +73,8 @@ class SphereARSCMDistiller:
         return unwrap_model(self.scm_modules).weighting
 
     def _cfg_at_pos(self, pos, cfg_scale=None, cfg_schedule=None):
+        if self.guidance_mode == "fixed":
+            return self.fixed_guidance_scale
         cfg_scale = self.cfg_scale if cfg_scale is None else cfg_scale
         cfg_schedule = self.cfg_schedule if cfg_schedule is None else cfg_schedule
         if cfg_scale <= 1.0:
@@ -93,6 +103,13 @@ class SphereARSCMDistiller:
         return t.clamp(self.t_min, self.t_max)
 
     def _sample_guidance_scale(self, count, device):
+        if self.guidance_mode == "fixed":
+            return torch.full(
+                (count,),
+                float(self.fixed_guidance_scale),
+                device=device,
+                dtype=torch.float32,
+            )
         if self.train_guidance_max < self.train_guidance_min:
             raise ValueError(
                 "--train-guidance-max must be >= --train-guidance-min, got "
@@ -109,6 +126,11 @@ class SphereARSCMDistiller:
             self.train_guidance_min,
             self.train_guidance_max,
         )
+
+    def _head_guidance_arg(self, guidance_scale):
+        if self.guidance_mode == "fixed":
+            return None
+        return guidance_scale
 
     @torch.no_grad()
     def encode_clean_latents(self, images):
@@ -197,7 +219,7 @@ class SphereARSCMDistiller:
                 x_arg,
                 t_arg,
                 cond,
-                guidance_scale=guidance_scale,
+                guidance_scale=self._head_guidance_arg(guidance_scale),
             )
 
         target_velocity, scaled_velocity_tangent = torch.func.jvp(
@@ -283,7 +305,7 @@ class SphereARSCMDistiller:
             x_t,
             t,
             cond,
-            guidance_scale=guidance_scale,
+            guidance_scale=self._head_guidance_arg(guidance_scale),
             return_log_weight=True,
         )
         diff = online_velocity.float() - target_velocity.float() - g.float()
@@ -379,7 +401,9 @@ class SphereARSCMDistiller:
             pred = head.sample(
                 noise,
                 cond,
-                guidance_scale=guidance_scale,
+                guidance_scale=self._head_guidance_arg(
+                    torch.tensor(guidance_scale, device=cond.device)
+                ),
                 sampling_steps=sampling_steps,
                 mid_t=mid_t,
                 project_fn=project_latent,
