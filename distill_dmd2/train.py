@@ -1,4 +1,3 @@
-import argparse
 import math
 import os
 import sys
@@ -34,14 +33,6 @@ from torch.utils.tensorboard import SummaryWriter
 from SphereAR.dataset import build_dataset
 from SphereAR.model import create_model, get_model_args
 from SphereAR.utils import create_logger, requires_grad
-from distill_dmd2.ar_utils import (
-    all_reduce_trainable_grads,
-    ar_backbone_parameters,
-    ar_backbone_state_dict,
-    load_ar_backbone_state_dict,
-    set_ar_backbone_trainable,
-    set_module_requires_grad,
-)
 from distill_dmd2.distiller import SphereARDMD2Distiller, unwrap_model
 from distill_dmd2.gan import (
     build_discriminator,
@@ -50,7 +41,11 @@ from distill_dmd2.gan import (
     generator_loss,
 )
 from distill_dmd2.heads import FakeScoreHead, OneStepHead
-from distill_dmd2.teacher_cache import TeacherPrefixCacheDataset, validate_teacher_cache
+
+
+def set_module_requires_grad(module, flag):
+    for param in module.parameters():
+        param.requires_grad_(flag)
 
 
 def init_distributed_mode(args):
@@ -100,13 +95,11 @@ def save_checkpoint(
     args,
     epoch,
     step,
-    teacher,
     student_head,
     fake_score_head,
     discriminator,
     opt_student,
     opt_fake,
-    opt_real,
     opt_disc,
     logger,
     keep_epoch=False,
@@ -119,17 +112,10 @@ def save_checkpoint(
         "optimizer_fake": opt_fake.state_dict(),
         "epoch": epoch,
         "step": step,
-        "self_forcing": args.self_forcing,
         "args": args,
     }
-    if args.self_forcing:
-        checkpoint["ar_backbone"] = ar_backbone_state_dict(teacher)
-    if args.self_forcing_train_real_score:
-        checkpoint["real_score_head"] = teacher.head.state_dict()
     if discriminator is not None:
         checkpoint["discriminator"] = unwrap_model(discriminator).state_dict()
-    if opt_real is not None:
-        checkpoint["optimizer_real"] = opt_real.state_dict()
     if opt_disc is not None:
         checkpoint["optimizer_disc"] = opt_disc.state_dict()
     path = os.path.join(args.results_dir, "last.pt")
@@ -206,29 +192,13 @@ def save_preview_samples(args, distiller, step, device, ptdtype, logger, tb_writ
             tb_writer.add_image("images/fixed_samples", grid_tensor, step)
         logger.info(f"Saved {len(saved_images)} preview samples to {step_dir}")
     finally:
-        if args.self_forcing:
-            set_ar_backbone_trainable(distiller.teacher, True)
-            if args.self_forcing_train_real_score:
-                distiller.teacher.head.train()
-                set_module_requires_grad(distiller.teacher.head, True)
-        else:
-            distiller.teacher.train(teacher_was_training)
+        distiller.teacher.train(teacher_was_training)
         student.train(student_was_training)
-
-
-def checkpoint_self_forcing(checkpoint):
-    if "self_forcing" in checkpoint:
-        return bool(checkpoint["self_forcing"])
-    ckpt_args = checkpoint.get("args", None)
-    if ckpt_args is not None and hasattr(ckpt_args, "self_forcing"):
-        return bool(ckpt_args.self_forcing)
-    return "ar_backbone" in checkpoint
 
 
 def load_distill_weights(
     args,
     checkpoint,
-    teacher,
     student_head,
     fake_score_head,
     discriminator,
@@ -236,16 +206,6 @@ def load_distill_weights(
     source,
     require_stage_match,
 ):
-    ckpt_is_self_forcing = checkpoint_self_forcing(checkpoint)
-    if require_stage_match and ckpt_is_self_forcing != args.self_forcing:
-        current_stage = "self-forcing" if args.self_forcing else "teacher-forcing"
-        checkpoint_stage = "self-forcing" if ckpt_is_self_forcing else "teacher-forcing"
-        raise ValueError(
-            f"--resume expects a {current_stage} checkpoint, but {source} is a "
-            f"{checkpoint_stage} checkpoint. Use --init-from for weight-only "
-            "initialization between stages."
-        )
-
     unwrap_model(student_head).load_state_dict(checkpoint["student_head"], strict=True)
     unwrap_model(fake_score_head).load_state_dict(
         checkpoint["fake_score_head"], strict=True
@@ -264,42 +224,9 @@ def load_distill_weights(
             f"--resume found discriminator weights in {source}, but the current "
             "configuration has --gan-domain none."
         )
-    if "ar_backbone" in checkpoint:
-        if args.self_forcing:
-            load_ar_backbone_state_dict(teacher, checkpoint["ar_backbone"])
-            logger.info(f"Loaded self-forcing AR backbone weights from {source}.")
-        else:
-            logger.info(
-                f"Ignored AR backbone weights in {source} because --self-forcing "
-                "is disabled."
-            )
-    elif args.self_forcing:
-        if require_stage_match:
-            raise ValueError(
-                f"{source} is a self-forcing resume checkpoint but has no "
-                "ar_backbone state."
-            )
-        logger.info(
-            f"{source} has no ar_backbone; self-forcing keeps the AR backbone "
-            "loaded from --teacher-ckpt."
-        )
-    if "real_score_head" in checkpoint:
-        if args.self_forcing_train_real_score:
-            teacher.head.load_state_dict(checkpoint["real_score_head"], strict=True)
-            logger.info(f"Loaded self-forcing real-score head from {source}.")
-        else:
-            logger.info(
-                f"Ignored real-score head weights in {source} because "
-                "--self-forcing-train-real-score is disabled."
-            )
-    elif args.self_forcing_train_real_score:
-        logger.info(
-            f"{source} has no real_score_head; trainable real score starts from "
-            "--teacher-ckpt."
-        )
 
 
-def load_init_from(args, teacher, student_head, fake_score_head, discriminator, logger):
+def load_init_from(args, student_head, fake_score_head, discriminator, logger):
     if not args.init_from:
         return
     if not os.path.exists(args.init_from):
@@ -308,7 +235,6 @@ def load_init_from(args, teacher, student_head, fake_score_head, discriminator, 
     load_distill_weights(
         args,
         checkpoint,
-        teacher,
         student_head,
         fake_score_head,
         discriminator,
@@ -322,8 +248,9 @@ def load_init_from(args, teacher, student_head, fake_score_head, discriminator, 
     )
 
 
-def load_resume(args, teacher, student_head, fake_score_head, discriminator,
-                opt_student, opt_fake, opt_real, opt_disc, logger):
+def load_resume(
+    args, student_head, fake_score_head, discriminator, opt_student, opt_fake, opt_disc, logger
+):
     if not args.resume:
         return 0, 0
     if not os.path.exists(args.resume):
@@ -332,7 +259,6 @@ def load_resume(args, teacher, student_head, fake_score_head, discriminator,
     load_distill_weights(
         args,
         checkpoint,
-        teacher,
         student_head,
         fake_score_head,
         discriminator,
@@ -345,19 +271,6 @@ def load_resume(args, teacher, student_head, fake_score_head, discriminator,
             raise KeyError(f"--resume checkpoint {args.resume} is missing {key}.")
     opt_student.load_state_dict(checkpoint["optimizer_student"])
     opt_fake.load_state_dict(checkpoint["optimizer_fake"])
-    if opt_real is not None:
-        if "optimizer_real" in checkpoint:
-            opt_real.load_state_dict(checkpoint["optimizer_real"])
-        else:
-            logger.info(
-                f"--resume checkpoint {args.resume} has no optimizer_real; "
-                "real-score optimizer starts fresh."
-            )
-    elif "optimizer_real" in checkpoint:
-        raise ValueError(
-            f"--resume found optimizer_real in {args.resume}, but "
-            "--self-forcing-train-real-score is disabled."
-        )
     if opt_disc is not None:
         if "optimizer_disc" not in checkpoint:
             raise KeyError(
@@ -371,13 +284,6 @@ def load_resume(args, teacher, student_head, fake_score_head, discriminator,
         )
     logger.info(f"Resumed distillation from {args.resume}")
     return checkpoint["epoch"], checkpoint["step"]
-
-
-def reduce_scalar(value, device):
-    if not torch.is_tensor(value):
-        value = torch.tensor(value, device=device, dtype=torch.float32)
-    dist.all_reduce(value, op=dist.ReduceOp.SUM)
-    return value / dist.get_world_size()
 
 
 def create_tb_writer(args, rank, logger):
@@ -395,7 +301,6 @@ def tensorboard_tag(key):
         "dm_loss": "loss/dm",
         "gan_g_loss": "loss/gan_g",
         "fake_score_loss": "loss/fake_score",
-        "real_score_loss": "loss/real_score",
         "disc_loss": "loss/discriminator",
         "dm_grad_norm": "dmd/grad_norm",
         "dm_real_fake_gap": "dmd/teacher_fake_gap",
@@ -403,9 +308,7 @@ def tensorboard_tag(key):
         "logits_fake_mean": "gan/logits_fake_mean",
         "grad_student_norm": "grad/student_norm",
         "grad_fake_score_norm": "grad/fake_score_norm",
-        "grad_real_score_norm": "grad/real_score_norm",
         "grad_discriminator_norm": "grad/discriminator_norm",
-        "grad_ar_backbone_norm": "grad/ar_backbone_norm",
     }
     return mapping.get(key)
 
@@ -417,7 +320,6 @@ def write_tensorboard_scalars(
     steps_per_sec,
     opt_student,
     opt_fake,
-    opt_real,
     opt_disc,
 ):
     if writer is None:
@@ -429,10 +331,6 @@ def write_tensorboard_scalars(
     writer.add_scalar("train/steps_per_sec", steps_per_sec, train_steps)
     writer.add_scalar("train/lr_student", opt_student.param_groups[0]["lr"], train_steps)
     writer.add_scalar("train/lr_fake_score", opt_fake.param_groups[0]["lr"], train_steps)
-    if opt_real is not None:
-        writer.add_scalar(
-            "train/lr_real_score", opt_real.param_groups[0]["lr"], train_steps
-        )
     if opt_disc is not None:
         writer.add_scalar(
             "train/lr_discriminator", opt_disc.param_groups[0]["lr"], train_steps
@@ -474,15 +372,6 @@ def sample_position_indices(seq_len, sample_size, device):
     if sample_size <= 0 or sample_size >= seq_len:
         return None
     return torch.randperm(seq_len, device=device)[:sample_size].sort().values
-
-
-def next_from_cycle(iterator, loader):
-    try:
-        batch = next(iterator)
-    except StopIteration:
-        iterator = iter(loader)
-        batch = next(iterator)
-    return batch, iterator
 
 
 def token_gan_inputs(latents, classes, position_indices):
@@ -557,50 +446,12 @@ def main(args):
 
     if args.resume and args.init_from:
         raise ValueError("--resume and --init-from are mutually exclusive.")
-    if (
-        not args.self_forcing
-        and args.prefix_mode == "teacher_cache"
-        and not args.teacher_cache_dir
-    ):
-        raise ValueError("--prefix-mode teacher_cache requires --teacher-cache-dir.")
-    prefix_noise_enabled = (
-        args.prefix_noise_prob > 0.0 or args.prefix_noise_prob_start > 0.0
-    )
-    if prefix_noise_enabled and not args.self_forcing and args.prefix_mode not in {
-        "real",
-        "teacher_cache",
-    }:
-        raise ValueError(
-            "--prefix-noise-prob is only supported with --prefix-mode real or teacher_cache."
-        )
-    if not (0.0 <= args.prefix_noise_prob <= 1.0):
-        raise ValueError("--prefix-noise-prob must be in [0, 1].")
-    if not (0.0 <= args.prefix_noise_prob_start <= 1.0):
-        raise ValueError("--prefix-noise-prob-start must be in [0, 1].")
-    if (
-        args.prefix_noise_schedule == "linear"
-        and args.prefix_noise_prob_start > args.prefix_noise_prob
-    ):
-        raise ValueError(
-            "--prefix-noise-schedule linear requires "
-            "--prefix-noise-prob-start <= --prefix-noise-prob."
-        )
-    if not (0.0 <= args.prefix_noise_t_min <= args.prefix_noise_t_max <= 1.0):
-        raise ValueError(
-            "--prefix-noise-t-min/t-max must satisfy 0 <= min <= max <= 1."
-        )
     if args.diffusion_gan and args.gan_domain not in {"latent_grid", "latent_token"}:
         raise ValueError(
             "--diffusion-gan is only supported with --gan-domain latent_grid "
             "or latent_token."
         )
-    if args.self_forcing_train_real_score and not args.self_forcing:
-        raise ValueError("--self-forcing-train-real-score requires --self-forcing.")
     teacher = load_teacher(args, device, logger)
-    set_ar_backbone_trainable(teacher, args.self_forcing)
-    if args.self_forcing_train_real_score:
-        teacher.head.train()
-        set_module_requires_grad(teacher.head, True)
     student_head = OneStepHead(teacher.head).to(device)
     fake_score_head = FakeScoreHead(teacher.head).to(device)
     discriminator = build_discriminator(
@@ -623,16 +474,9 @@ def main(args):
 
     student_params = list(student_head.parameters())
     generator_params = list(student_params)
-    if args.self_forcing:
-        generator_params += list(ar_backbone_parameters(teacher))
     opt_student = create_optimizer(generator_params, args.student_lr, args.weight_decay)
     opt_fake = create_optimizer(
         fake_score_head.parameters(), args.fake_score_lr, args.weight_decay
-    )
-    opt_real = (
-        create_optimizer(teacher.head.parameters(), args.real_score_lr, args.weight_decay)
-        if args.self_forcing_train_real_score
-        else None
     )
     opt_disc = (
         create_optimizer(discriminator.parameters(), args.disc_lr, args.weight_decay)
@@ -642,7 +486,6 @@ def main(args):
 
     load_init_from(
         args,
-        teacher,
         student_head,
         fake_score_head,
         discriminator,
@@ -650,13 +493,11 @@ def main(args):
     )
     start_epoch, train_steps = load_resume(
         args,
-        teacher,
         student_head,
         fake_score_head,
         discriminator,
         opt_student,
         opt_fake,
-        opt_real,
         opt_disc,
         logger,
     )
@@ -685,40 +526,6 @@ def main(args):
         pin_memory=True,
         drop_last=True,
     )
-    cache_loader = None
-    cache_sampler = None
-    if not args.self_forcing and args.prefix_mode == "teacher_cache":
-        cache_meta = validate_teacher_cache(args.teacher_cache_dir, args)
-        cache_dataset = TeacherPrefixCacheDataset(args.teacher_cache_dir)
-        min_cache_samples = per_gpu_batch * dist.get_world_size()
-        if len(cache_dataset) < min_cache_samples:
-            raise ValueError(
-                "Teacher prefix cache is too small for the current world size and "
-                f"microbatch: len(cache)={len(cache_dataset)}, need at least "
-                f"{min_cache_samples} samples."
-            )
-        cache_sampler = DistributedSampler(
-            cache_dataset,
-            num_replicas=dist.get_world_size(),
-            rank=rank,
-            shuffle=True,
-            seed=args.global_seed + 17,
-        )
-        cache_loader = DataLoader(
-            cache_dataset,
-            batch_size=per_gpu_batch,
-            sampler=cache_sampler,
-            shuffle=False,
-            num_workers=args.teacher_cache_num_workers,
-            pin_memory=True,
-            drop_last=True,
-        )
-        logger.info(
-            f"Teacher prefix cache contains {len(cache_dataset):,} samples "
-            f"({args.teacher_cache_dir}); "
-            f"cache teacher CFG: {cache_meta.get('teacher_sample_cfg_scale')}; "
-            f"cache teacher steps: {cache_meta.get('teacher_sample_steps')}"
-        )
     logger.info(f"Dataset contains {len(dataset):,} images ({args.data_path})")
     logger.info(
         f"Effective global batch size: {args.global_batch_size}; "
@@ -726,17 +533,8 @@ def main(args):
         f"gradient accumulation steps: {args.grad_accum_steps}"
     )
     logger.info(
-        f"Self-forcing: {args.self_forcing}; "
-        f"train real score: {args.self_forcing_train_real_score}; "
         f"trainable student/generator params: {count_parameters(generator_params):,}; "
-        f"trainable AR backbone params: {count_parameters(list(ar_backbone_parameters(teacher))):,}; "
-        f"trainable real-score params: {count_parameters(teacher.head.parameters()):,}"
-    )
-    logger.info(
-        f"Clean prefix noise: prob={args.prefix_noise_prob}; "
-        f"prob_start={args.prefix_noise_prob_start}; "
-        f"schedule={args.prefix_noise_schedule}; "
-        f"t_range=[{args.prefix_noise_t_min}, {args.prefix_noise_t_max}]"
+        f"teacher params trainable: {count_parameters(teacher.parameters()):,}"
     )
     logger.info(
         f"Latent diffusion-GAN noise: enabled={args.diffusion_gan}; "
@@ -763,19 +561,13 @@ def main(args):
     running_counts = {}
     log_count = 0
     start_time = time.time()
-    if args.self_forcing:
-        logger.info(f"Training DMD2 self-forcing stage for up to {max_steps} steps")
-    else:
-        logger.info(f"Training DMD2 baseline for up to {max_steps} steps")
+    logger.info(f"Training DMD2 real-prefix baseline for up to {max_steps} steps")
 
     for epoch in range(start_epoch, args.epochs):
         sampler.set_epoch(epoch)
-        if cache_sampler is not None:
-            cache_sampler.set_epoch(epoch)
         dataset.set_epoch(epoch)
         dataset.set_aug_ratio(1.0)
         loader_iter = iter(loader)
-        cache_iter = iter(cache_loader) if cache_loader is not None else None
 
         completed_steps_in_epoch = max(0, train_steps - epoch * steps_per_epoch)
         completed_steps_in_epoch = min(completed_steps_in_epoch, steps_per_epoch)
@@ -786,8 +578,6 @@ def main(args):
                     next(loader_iter)
                 except StopIteration:
                     break
-                if cache_iter is not None:
-                    _, cache_iter = next_from_cycle(cache_iter, cache_loader)
             logger.info(
                 f"Skipped {skip_microbatches} microbatches in epoch {epoch} "
                 f"after resuming at optimizer step {train_steps}."
@@ -804,10 +594,7 @@ def main(args):
                     real_batch = next(loader_iter)
                 except StopIteration:
                     break
-                cache_batch = None
-                if cache_iter is not None:
-                    cache_batch, cache_iter = next_from_cycle(cache_iter, cache_loader)
-                microbatches.append((real_batch, cache_batch))
+                microbatches.append(real_batch)
             if len(microbatches) < args.grad_accum_steps:
                 break
 
@@ -819,14 +606,12 @@ def main(args):
 
             opt_student.zero_grad(set_to_none=True)
             opt_fake.zero_grad(set_to_none=True)
-            if opt_real is not None:
-                opt_real.zero_grad(set_to_none=True)
             if discriminator is not None and args.gan_weight > 0:
                 opt_disc.zero_grad(set_to_none=True)
 
             step_logs = {}
             accum_scale = 1.0 / args.grad_accum_steps
-            for accum_idx, (real_batch, cache_batch) in enumerate(microbatches):
+            for accum_idx, real_batch in enumerate(microbatches):
                 real_images, real_classes = real_batch
                 sync_gradients = accum_idx == args.grad_accum_steps - 1
                 with ddp_sync_context(
@@ -836,48 +621,15 @@ def main(args):
                         memory_format=torch.channels_last
                     )
                     real_classes = real_classes.to(device, non_blocking=True)
-                    real_latents = None
-                    if (not args.self_forcing and args.prefix_mode == "real") or (
-                        args.gan_domain in {"latent_grid", "latent_token"}
-                    ) or args.self_forcing_train_real_score:
-                        real_latents = distiller.encode_real_latents(real_images)
-
-                    prefix_latents = None
-                    if args.self_forcing:
-                        fake_classes = torch.randint(
-                            0, args.num_classes, (real_images.shape[0],), device=device
-                        )
-                    elif args.prefix_mode == "real":
-                        fake_classes = real_classes
-                    elif args.prefix_mode == "teacher_cache":
-                        cached_latents, cached_classes = cache_batch
-                        cached_latents = cached_latents.to(device, non_blocking=True)
-                        fake_classes = cached_classes.to(device, non_blocking=True)
-                        prefix_latents = cached_latents
-                    else:
-                        fake_classes = torch.randint(
-                            0, args.num_classes, (real_images.shape[0],), device=device
-                        )
-                    if not args.self_forcing and prefix_latents is None:
-                        prefix_latents = real_latents
+                    real_latents = distiller.encode_real_latents(real_images)
+                    fake_classes = real_classes
 
                     with torch.amp.autocast("cuda", dtype=ptdtype):
                         generated_latents, conds = distiller.generate_latents(
                             fake_classes,
                             requires_grad=do_generator_update,
-                            prefix_mode=args.prefix_mode,
-                            real_latents=prefix_latents,
-                            teacher_sample_steps=args.teacher_sample_steps,
-                            teacher_cfg_scale=args.teacher_sample_cfg_scale,
-                            teacher_cfg_schedule=args.teacher_sample_cfg_schedule,
-                            self_forcing=args.self_forcing,
-                            self_forcing_detach_cache=args.self_forcing_detach_cache,
+                            real_latents=real_latents,
                             teacher_score_cfg=do_generator_update,
-                            prefix_noise_prob=args.prefix_noise_prob,
-                            prefix_noise_t_min=args.prefix_noise_t_min,
-                            prefix_noise_t_max=args.prefix_noise_t_max,
-                            prefix_noise_prob_start=args.prefix_noise_prob_start,
-                            prefix_noise_schedule=args.prefix_noise_schedule,
                         )
                         position_indices = sample_position_indices(
                             generated_latents.shape[1],
@@ -931,14 +683,6 @@ def main(args):
                             generated_latents.detach(), conds.detach(), position_indices
                         )
                     (fake_score_loss * accum_scale).backward()
-                    if opt_real is not None:
-                        with torch.amp.autocast("cuda", dtype=ptdtype):
-                            real_score_loss = distiller.real_score_loss(
-                                real_latents, real_classes, position_indices
-                            )
-                        (real_score_loss * accum_scale).backward()
-                    else:
-                        real_score_loss = torch.tensor(0.0, device=device)
 
                     if discriminator is not None and args.gan_weight > 0:
                         with torch.no_grad():
@@ -999,7 +743,6 @@ def main(args):
 
                     micro_logs = {
                         "fake_score_loss": fake_score_loss.detach(),
-                        "real_score_loss": real_score_loss.detach(),
                         "disc_loss": disc_loss.detach(),
                         **gan_logs,
                     }
@@ -1016,21 +759,10 @@ def main(args):
                         step_logs[k] = step_logs.get(k, 0.0) + float(v.detach().float())
 
             if do_generator_update:
-                if args.self_forcing:
-                    ar_params = list(ar_backbone_parameters(teacher))
-                    all_reduce_trainable_grads(ar_params)
-                else:
-                    ar_params = []
                 student_grad_norm = grad_norm(student_params, device)
-                if args.self_forcing:
-                    ar_grad_norm = grad_norm(ar_params, device)
                 if args.max_grad_norm > 0:
                     torch.nn.utils.clip_grad_norm_(generator_params, args.max_grad_norm)
                 step_logs["grad_student_norm"] = float(student_grad_norm.detach().float())
-                if args.self_forcing:
-                    step_logs["grad_ar_backbone_norm"] = float(
-                        ar_grad_norm.detach().float()
-                    )
                 opt_student.step()
             fake_grad_norm = grad_norm(fake_score_head.parameters(), device)
             if args.max_grad_norm > 0:
@@ -1039,18 +771,6 @@ def main(args):
                 )
             step_logs["grad_fake_score_norm"] = float(fake_grad_norm.detach().float())
             opt_fake.step()
-            if opt_real is not None:
-                real_score_params = list(teacher.head.parameters())
-                all_reduce_trainable_grads(real_score_params)
-                real_grad_norm = grad_norm(real_score_params, device)
-                if args.max_grad_norm > 0:
-                    torch.nn.utils.clip_grad_norm_(
-                        real_score_params, args.max_grad_norm
-                    )
-                step_logs["grad_real_score_norm"] = float(
-                    real_grad_norm.detach().float()
-                )
-                opt_real.step()
             if discriminator is not None and args.gan_weight > 0:
                 disc_grad_norm = grad_norm(discriminator.parameters(), device)
                 if args.max_grad_norm > 0:
@@ -1102,7 +822,6 @@ def main(args):
                         steps_per_sec,
                         opt_student,
                         opt_fake,
-                        opt_real,
                         opt_disc,
                     )
                 running = {}
@@ -1119,13 +838,11 @@ def main(args):
                     args,
                     epoch,
                     train_steps,
-                    teacher,
                     student_head,
                     fake_score_head,
                     discriminator,
                     opt_student,
                     opt_fake,
-                    opt_real,
                     opt_disc,
                     logger,
                 )
@@ -1150,13 +867,11 @@ def main(args):
                 args,
                 save_epoch,
                 train_steps,
-                teacher,
                 student_head,
                 fake_score_head,
                 discriminator,
                 opt_student,
                 opt_fake,
-                opt_real,
                 opt_disc,
                 logger,
                 keep_epoch=epoch_steps >= steps_per_epoch,
@@ -1197,7 +912,6 @@ if __name__ == "__main__":
     parser.add_argument("--num-workers", type=int, default=8)
     parser.add_argument("--student-lr", type=float, default=2e-6)
     parser.add_argument("--fake-score-lr", type=float, default=2e-6)
-    parser.add_argument("--real-score-lr", type=float, default=2e-6)
     parser.add_argument("--disc-lr", type=float, default=2e-6)
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--max-grad-norm", type=float, default=10.0)
@@ -1205,83 +919,10 @@ if __name__ == "__main__":
     parser.add_argument("--gan-weight", type=float, default=3e-3)
     parser.add_argument("--dfake-gen-update-ratio", type=int, default=5)
     parser.add_argument(
-        "--self-forcing",
-        action="store_true",
-        help="Use student autoregressive rollout as prefixes and train the AR backbone with the one-step head.",
-    )
-    parser.add_argument(
-        "--self-forcing-train-real-score",
-        action="store_true",
-        help=(
-            "Also update the teacher diffusion head during self-forcing, using "
-            "real-latent flow matching at the same frequency as fake-score updates."
-        ),
-    )
-    detach_group = parser.add_mutually_exclusive_group()
-    detach_group.add_argument(
-        "--self-forcing-detach-cache",
-        action="store_true",
-        default=True,
-        help="Detach generated prefix tokens and previous KV cache during self-forcing.",
-    )
-    detach_group.add_argument(
-        "--no-self-forcing-detach-cache",
-        dest="self_forcing_detach_cache",
-        action="store_false",
-        help="Allow gradients through generated prefix tokens and previous KV cache during self-forcing.",
-    )
-    parser.add_argument(
-        "--prefix-mode",
-        type=str,
-        default="real",
-        choices=["teacher_forcing", "real", "teacher_cache"],
-    )
-    parser.add_argument("--teacher-cache-dir", type=str, default="")
-    parser.add_argument("--teacher-cache-num-workers", type=int, default=4)
-    parser.add_argument("--teacher-sample-steps", type=int, default=100)
-    parser.add_argument("--teacher-sample-cfg-scale", type=float, default=1.0)
-    parser.add_argument(
-        "--teacher-sample-cfg-schedule",
-        type=str,
-        default="linear",
-        choices=["linear", "constant"],
-    )
-    parser.add_argument(
         "--token-sample-size",
         type=int,
         default=-1,
         help="Number of raster positions used by DM/fake-score losses per step; <=0 uses all positions.",
-    )
-    parser.add_argument(
-        "--prefix-noise-prob",
-        type=float,
-        default=0.0,
-        help="End/max per-token probability of noising clean real/cache prefixes before AR conditioning.",
-    )
-    parser.add_argument(
-        "--prefix-noise-prob-start",
-        type=float,
-        default=0.0,
-        help="Start probability for linear clean-prefix noising.",
-    )
-    parser.add_argument(
-        "--prefix-noise-schedule",
-        type=str,
-        default="constant",
-        choices=["constant", "linear"],
-        help="Position schedule for clean-prefix noising probability.",
-    )
-    parser.add_argument(
-        "--prefix-noise-t-min",
-        type=float,
-        default=0.8,
-        help="Lower bound for t in noisy_prefix = t * clean + (1 - t) * noise.",
-    )
-    parser.add_argument(
-        "--prefix-noise-t-max",
-        type=float,
-        default=1.0,
-        help="Upper bound for t in noisy_prefix = t * clean + (1 - t) * noise.",
     )
     parser.add_argument("--cfg-scale", type=float, default=4.6)
     parser.add_argument(

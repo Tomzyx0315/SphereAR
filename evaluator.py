@@ -25,10 +25,18 @@ FID_SPATIAL_NAME = "mixed_6/conv:0"
 
 
 def main():
+    global INCEPTION_V3_PATH
     parser = argparse.ArgumentParser()
     parser.add_argument("ref_batch", help="path to reference batch npz file")
     parser.add_argument("sample_batch", help="path to sample batch npz file")
+    parser.add_argument(
+        "--inception-path",
+        type=str,
+        default=INCEPTION_V3_PATH,
+        help="Path for classify_image_graph_def.pb.",
+    )
     args = parser.parse_args()
+    INCEPTION_V3_PATH = args.inception_path
 
     config = tf.ConfigProto(
         allow_soft_placement=True  # allows DecodeJpeg to run on CPU in Inception graph

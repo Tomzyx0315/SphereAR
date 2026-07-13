@@ -138,3 +138,5 @@ weights*
 ft_weights*
 finetune_scripts/*.dict
 *.pdf
+
+evaluator_torch.py

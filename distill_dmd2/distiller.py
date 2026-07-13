@@ -115,102 +115,7 @@ class SphereARDMD2Distiller:
         return latents
 
     @torch.no_grad()
-    def apply_prefix_noise(
-        self,
-        latents,
-        noise_prob=0.0,
-        t_min=0.8,
-        t_max=1.0,
-        prob_start=0.0,
-        schedule="constant",
-    ):
-        if noise_prob <= 0.0 and prob_start <= 0.0:
-            return latents
-        if not (0.0 <= prob_start <= 1.0 and 0.0 <= noise_prob <= 1.0):
-            raise ValueError(
-                "prefix noise probabilities must be in [0, 1], "
-                f"got start={prob_start}, end={noise_prob}"
-            )
-        if not (0.0 <= t_min <= t_max <= 1.0):
-            raise ValueError(
-                "prefix noise t range must satisfy 0 <= t_min <= t_max <= 1, "
-                f"got {t_min}, {t_max}"
-            )
-
-        mask_shape = latents.shape[:2]
-        if schedule == "constant":
-            prob = torch.full(mask_shape, noise_prob, device=latents.device)
-        elif schedule == "linear":
-            if prob_start > noise_prob:
-                raise ValueError(
-                    "linear prefix noise schedule requires "
-                    f"prob_start <= noise_prob, got {prob_start} > {noise_prob}"
-                )
-            seq_len = latents.shape[1]
-            if seq_len == 1:
-                pos_prob = torch.full((1,), noise_prob, device=latents.device)
-            else:
-                progress = torch.linspace(0.0, 1.0, seq_len, device=latents.device)
-                pos_prob = prob_start + (noise_prob - prob_start) * progress
-            prob = pos_prob.unsqueeze(0).expand(mask_shape)
-        else:
-            raise ValueError(f"Unknown prefix noise schedule: {schedule}")
-        mask = torch.rand(mask_shape, device=latents.device) < prob
-
-        t = torch.empty(mask_shape, device=latents.device, dtype=torch.float32)
-        t.uniform_(t_min, t_max)
-        t = t.to(dtype=latents.dtype).unsqueeze(-1)
-        noise = torch.randn_like(latents)
-        mixed = t * latents + (1.0 - t) * noise
-        return torch.where(mask.unsqueeze(-1), mixed, latents)
-
-    @torch.no_grad()
-    def sample_teacher_latents(
-        self,
-        class_id,
-        sample_steps,
-        cfg_scale=1.0,
-        cfg_schedule="linear",
-    ):
-        teacher = self.teacher
-        if cfg_scale > 1.0:
-            cond_null = torch.ones_like(class_id) * teacher.num_classes
-            class_for_ar = torch.cat([class_id, cond_null], dim=0)
-        else:
-            class_for_ar = class_id
-
-        bsz = class_for_ar.shape[0]
-        act_bsz = class_id.shape[0]
-        teacher.enable_kv_cache(bsz)
-        class_tokens = teacher.cls_embedding(class_for_ar).view(
-            bsz, teacher.cls_token_num, -1
-        )
-
-        last_pred = None
-        latents = []
-        for pos in range(teacher.h * teacher.w):
-            if pos == 0:
-                x = self._run_ar_step(class_tokens, 0, teacher.cls_token_num)
-            else:
-                ar_token = teacher.proj_in(last_pred)
-                x = self._run_ar_step(
-                    ar_token,
-                    pos + teacher.cls_token_num - 1,
-                    pos + teacher.cls_token_num,
-                )
-            last_pred = teacher.head_sample(
-                x[:, -1:, :],
-                pos,
-                sample_steps,
-                cfg_scale,
-                cfg_schedule,
-            )
-            latents.append(last_pred)
-
-        return torch.cat(latents, dim=1)[:act_bsz]
-
-    @torch.no_grad()
-    def teacher_forced_conditions(self, class_id, teacher_latents, teacher_score_cfg=True):
+    def prefix_conditions(self, class_id, prefix_latents, teacher_score_cfg=True):
         teacher = self.teacher
         cfg_mult = (
             self.teacher_score_cfg_mult
@@ -220,10 +125,9 @@ class SphereARDMD2Distiller:
         if cfg_mult == 2:
             cond_null = torch.ones_like(class_id) * teacher.num_classes
             class_for_ar = torch.cat([class_id, cond_null], dim=0)
-            prefix_latents = torch.cat([teacher_latents, teacher_latents], dim=0)
+            prefix_latents = torch.cat([prefix_latents, prefix_latents], dim=0)
         else:
             class_for_ar = class_id
-            prefix_latents = teacher_latents
 
         bsz = class_for_ar.shape[0]
         class_tokens = teacher.cls_embedding(class_for_ar).view(
@@ -254,69 +158,26 @@ class SphereARDMD2Distiller:
                 latents.append(self._student_step(noise, cond, pos))
         return torch.cat(latents, dim=1)
 
-    def generate_latents_teacher_forcing(
-        self,
-        class_id,
-        requires_grad,
-        teacher_sample_steps,
-        teacher_cfg_scale=1.0,
-        teacher_cfg_schedule="linear",
-        teacher_score_cfg=True,
-    ):
-        teacher_latents = self.sample_teacher_latents(
-            class_id,
-            sample_steps=teacher_sample_steps,
-            cfg_scale=teacher_cfg_scale,
-            cfg_schedule=teacher_cfg_schedule,
-        )
-        conds = self.teacher_forced_conditions(
-            class_id, teacher_latents, teacher_score_cfg=teacher_score_cfg
-        )
-        latents = self._generate_from_conditions(class_id, conds, requires_grad)
-        return latents, conds
-
     def generate_latents_real_prefix(
         self,
         class_id,
         real_latents,
         requires_grad,
-        prefix_noise_prob=0.0,
-        prefix_noise_t_min=0.8,
-        prefix_noise_t_max=1.0,
-        prefix_noise_prob_start=0.0,
-        prefix_noise_schedule="constant",
         teacher_score_cfg=True,
     ):
         if real_latents is None:
             raise ValueError("real prefix mode requires real_latents.")
-        prefix_latents = self.apply_prefix_noise(
-            real_latents,
-            noise_prob=prefix_noise_prob,
-            t_min=prefix_noise_t_min,
-            t_max=prefix_noise_t_max,
-            prob_start=prefix_noise_prob_start,
-            schedule=prefix_noise_schedule,
-        )
-        conds = self.teacher_forced_conditions(
-            class_id, prefix_latents, teacher_score_cfg=teacher_score_cfg
+        conds = self.prefix_conditions(
+            class_id, real_latents, teacher_score_cfg=teacher_score_cfg
         )
         latents = self._generate_from_conditions(class_id, conds, requires_grad)
         return latents, conds
 
-    def generate_latents_self_forcing(
-        self,
-        class_id,
-        requires_grad=True,
-        detach_cache=False,
-        teacher_score_cfg=True,
-    ):
-        """Roll out student tokens autoregressively and keep the AR graph when requested."""
+    @torch.no_grad()
+    def generate_latents_autoregressive(self, class_id):
+        """Generate a full latent grid by feeding student tokens back to the AR trunk."""
         teacher = self.teacher
-        cfg_mult = (
-            self.teacher_score_cfg_mult
-            if (teacher_score_cfg or self.student_fake_cfg)
-            else 1
-        )
+        cfg_mult = self.teacher_score_cfg_mult if self.student_fake_cfg else 1
         if cfg_mult == 2:
             cond_null = torch.ones_like(class_id) * teacher.num_classes
             class_for_ar = torch.cat([class_id, cond_null], dim=0)
@@ -325,8 +186,6 @@ class SphereARDMD2Distiller:
 
         bsz = class_for_ar.shape[0]
         act_bsz = class_id.shape[0]
-        old_detach_cache = teacher.layers[0].attention.detach_kv_cache
-        teacher.set_kv_cache_detach(detach_cache)
         teacher.enable_kv_cache(bsz)
         class_tokens = teacher.cls_embedding(class_for_ar).view(
             bsz, teacher.cls_token_num, -1
@@ -335,119 +194,45 @@ class SphereARDMD2Distiller:
         latents = []
         conds = []
         last_pred = None
-        grad_context = nullcontext() if requires_grad else torch.no_grad()
-        try:
-            with grad_context:
-                for pos in range(teacher.h * teacher.w):
-                    if pos == 0:
-                        x = self._run_ar_step(
-                            class_tokens,
-                            0,
-                            teacher.cls_token_num,
-                            requires_grad=requires_grad,
-                        )
-                    else:
-                        ar_token = teacher.proj_in(last_pred)
-                        x = self._run_ar_step(
-                            ar_token,
-                            pos + teacher.cls_token_num - 1,
-                            pos + teacher.cls_token_num,
-                            requires_grad=requires_grad,
-                        )
-                    cond = x[:, -1:, :] + teacher.pos_for_diff.weight[pos : pos + 1, :]
-                    cond_flat = cond.view(-1, cond.shape[-1])
-                    conds.append(cond_flat)
-                    student_cond = (
-                        cond_flat[:act_bsz]
-                        if (cfg_mult == 2 and not self.student_fake_cfg)
-                        else cond_flat
-                    )
+        for pos in range(teacher.h * teacher.w):
+            if pos == 0:
+                x = self._run_ar_step(class_tokens, 0, teacher.cls_token_num)
+            else:
+                ar_token = teacher.proj_in(last_pred)
+                x = self._run_ar_step(
+                    ar_token,
+                    pos + teacher.cls_token_num - 1,
+                    pos + teacher.cls_token_num,
+                )
+            cond = x[:, -1:, :] + teacher.pos_for_diff.weight[pos : pos + 1, :]
+            cond_flat = cond.view(-1, cond.shape[-1])
+            conds.append(cond_flat)
+            student_cond = (
+                cond_flat[:act_bsz]
+                if (cfg_mult == 2 and not self.student_fake_cfg)
+                else cond_flat
+            )
 
-                    noise = torch.randn(
-                        act_bsz, teacher.latent_dim, device=class_id.device
-                    )
-                    pred = self._student_step(noise, student_cond, pos)
-                    latents.append(pred)
-                    prefix_pred = pred.detach() if detach_cache else pred
-                    last_pred = (
-                        prefix_pred
-                        if cfg_mult == 1
-                        else torch.cat([prefix_pred, prefix_pred], dim=0)
-                    )
-        finally:
-            teacher.set_kv_cache_detach(old_detach_cache)
+            noise = torch.randn(act_bsz, teacher.latent_dim, device=class_id.device)
+            pred = self._student_step(noise, student_cond, pos)
+            latents.append(pred)
+            last_pred = pred if cfg_mult == 1 else torch.cat([pred, pred], dim=0)
 
         return torch.cat(latents, dim=1), torch.stack(conds, dim=1)
-
-    def generate_latents_autoregressive(self, class_id, requires_grad=False):
-        """Generate a full latent grid by feeding student tokens back to the AR trunk."""
-        if requires_grad:
-            return self.generate_latents_self_forcing(
-                class_id, requires_grad=True, teacher_score_cfg=False
-            )
-        return self.generate_latents_self_forcing(
-            class_id, requires_grad=False, teacher_score_cfg=False
-        )
 
     def generate_latents(
         self,
         class_id,
         requires_grad,
-        prefix_mode="real",
         real_latents=None,
-        teacher_sample_steps=100,
-        teacher_cfg_scale=1.0,
-        teacher_cfg_schedule="linear",
-        self_forcing=False,
-        self_forcing_detach_cache=False,
         teacher_score_cfg=True,
-        prefix_noise_prob=0.0,
-        prefix_noise_t_min=0.8,
-        prefix_noise_t_max=1.0,
-        prefix_noise_prob_start=0.0,
-        prefix_noise_schedule="constant",
     ):
-        if self_forcing:
-            return self.generate_latents_self_forcing(
-                class_id,
-                requires_grad=requires_grad,
-                detach_cache=self_forcing_detach_cache,
-                teacher_score_cfg=teacher_score_cfg,
-            )
-        if prefix_mode == "teacher_forcing":
-            return self.generate_latents_teacher_forcing(
-                class_id,
-                requires_grad=requires_grad,
-                teacher_sample_steps=teacher_sample_steps,
-                teacher_cfg_scale=teacher_cfg_scale,
-                teacher_cfg_schedule=teacher_cfg_schedule,
-                teacher_score_cfg=teacher_score_cfg,
-            )
-        if prefix_mode == "real":
-            return self.generate_latents_real_prefix(
-                class_id,
-                real_latents=real_latents,
-                requires_grad=requires_grad,
-                teacher_score_cfg=teacher_score_cfg,
-                prefix_noise_prob=prefix_noise_prob,
-                prefix_noise_t_min=prefix_noise_t_min,
-                prefix_noise_t_max=prefix_noise_t_max,
-                prefix_noise_prob_start=prefix_noise_prob_start,
-                prefix_noise_schedule=prefix_noise_schedule,
-            )
-        if prefix_mode == "teacher_cache":
-            return self.generate_latents_real_prefix(
-                class_id,
-                real_latents=real_latents,
-                requires_grad=requires_grad,
-                teacher_score_cfg=teacher_score_cfg,
-                prefix_noise_prob=prefix_noise_prob,
-                prefix_noise_t_min=prefix_noise_t_min,
-                prefix_noise_t_max=prefix_noise_t_max,
-                prefix_noise_prob_start=prefix_noise_prob_start,
-                prefix_noise_schedule=prefix_noise_schedule,
-            )
-        raise ValueError(f"Unknown prefix mode: {prefix_mode}")
+        return self.generate_latents_real_prefix(
+            class_id,
+            real_latents=real_latents,
+            requires_grad=requires_grad,
+            teacher_score_cfg=teacher_score_cfg,
+        )
 
     def decode_latents(self, latents):
         return self.teacher.vae.decode(latents)
@@ -579,37 +364,3 @@ class SphereARDMD2Distiller:
 
         pred_velocity = self.fake_score_head(x_t, t, cond)
         return F.mse_loss(pred_velocity, target_velocity, reduction="mean")
-
-    def real_score_loss(self, real_latents, class_id, position_indices=None):
-        conds = self.teacher_forced_conditions(
-            class_id, real_latents, teacher_score_cfg=True
-        )
-        real_latents, conds, _positions = self._select_positions(
-            real_latents, conds, position_indices
-        )
-        bsz, num_pos, latent_dim = real_latents.shape
-        x = real_latents.detach().permute(1, 0, 2).reshape(num_pos * bsz, latent_dim)
-
-        if self.teacher_score_cfg_mult == 2:
-            cond_by_branch = conds.reshape(2, bsz, num_pos, -1)
-            cond = torch.cat(
-                [
-                    cond_by_branch[0].permute(1, 0, 2).reshape(num_pos * bsz, -1),
-                    cond_by_branch[1].permute(1, 0, 2).reshape(num_pos * bsz, -1),
-                ],
-                dim=0,
-            )
-            x = torch.cat([x, x], dim=0)
-        else:
-            cond = conds.permute(1, 0, 2).reshape(num_pos * bsz, -1)
-
-        with torch.autocast(device_type="cuda", enabled=False):
-            t = torch.randn(x.shape[0], device=x.device).sigmoid()
-            noise = torch.randn_like(x)
-            x_t = (1.0 - t.view(-1, 1)) * noise + t.view(-1, 1) * x
-            target_velocity = x - noise
-        pred_velocity = self.teacher.head.net(x_t, t, cond)
-        with torch.autocast(device_type="cuda", enabled=False):
-            return F.mse_loss(
-                pred_velocity.float(), target_velocity, reduction="mean"
-            )

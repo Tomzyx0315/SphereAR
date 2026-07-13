@@ -20,8 +20,8 @@ across all ranks:
 per_gpu_microbatch = global_batch_size / (world_size * grad_accum_steps)
 ```
 
-Each optimizer step runs `grad_accum_steps` full microbatch passes through
-teacher-prefix generation, student generation, fake-score update, and
+Each optimizer step runs `grad_accum_steps` full microbatch passes through real
+VAE encoding, AR conditioning, student generation, fake-score update, and
 discriminator update. Losses are divided by `grad_accum_steps` before backward.
 The dataloader drops incomplete effective batches at the end of an epoch.
 
@@ -30,7 +30,6 @@ The dataloader drops incomplete effective batches at the end of an epoch.
 The default distillation baseline is:
 
 ```bash
---prefix-mode real
 --token-sample-size 256
 --cfg-scale 4.6
 --cfg-schedule linear
@@ -90,151 +89,19 @@ Inherited model flags:
 
 Use the model flag that matches the teacher checkpoint.
 
-### Prefix Construction
+### Real Prefix Construction
 
-Flags:
-
-```bash
---prefix-mode teacher_forcing
---prefix-mode real
---prefix-mode teacher_cache
---teacher-cache-dir /path/to/teacher_cache
---teacher-cache-num-workers 4
---prefix-noise-prob 0.0
---prefix-noise-prob-start 0.0
---prefix-noise-schedule constant
---prefix-noise-schedule linear
---prefix-noise-t-min 0.8
---prefix-noise-t-max 1.0
---self-forcing
---self-forcing-detach-cache
---no-self-forcing-detach-cache
-```
-
-Modes:
-
-- `teacher_forcing`: teacher samples a clean latent sequence first; the frozen
-  AR trunk builds conditions from teacher clean prefixes.
-- `teacher_cache`: loads offline-cached teacher clean latent sequences; the
-  frozen AR trunk builds conditions from cached teacher clean prefixes.
-- `real`: VAE encodes the current real image batch; the frozen AR trunk builds
-  conditions from real-image latent prefixes.
-- `--prefix-noise-prob`: end/max per-token probability of corrupting clean
-  `real` or `teacher_cache` prefixes before AR conditioning. With
-  `--prefix-noise-schedule constant`, all raster positions use this probability.
-  With `--prefix-noise-schedule linear`, the probability grows from
-  `--prefix-noise-prob-start` at the first token to `--prefix-noise-prob` at the
-  last token. Selected tokens use
-  `t * clean + (1 - t) * noise`, with `t` sampled uniformly from
-  `[--prefix-noise-t-min, --prefix-noise-t-max]`.
-- `--self-forcing`: second-stage mode where the student rolls out tokens
-  autoregressively, position `i` is conditioned on generated tokens `< i`, and
-  the AR backbone is trained together with the one-step head. The VAE and
-  teacher diffusion head remain frozen. `--self-forcing` overrides
-  `--prefix-mode`.
-- `--self-forcing` detaches previous generated tokens and previous KV cache
-  entries by default. The generated prefix values are still student samples,
-  but gradients are truncated across AR history.
-- `--no-self-forcing-detach-cache`: used with `--self-forcing` to allow
-  gradients through previous generated tokens and previous KV cache entries.
-
-Suggested comparisons:
-
-```bash
-# Main baseline
---prefix-mode real
-
-# Teacher-forced prefix ablation
---prefix-mode teacher_forcing
-
-# Noisy real-prefix diagnostic
---prefix-mode real --prefix-noise-prob 0.25 --prefix-noise-t-min 0.8
-
-# Linear noisy real-prefix diagnostic
---prefix-mode real --prefix-noise-schedule linear --prefix-noise-prob-start 0.0 --prefix-noise-prob 0.25 --prefix-noise-t-min 0.8
-
-# Offline teacher-prefix cache
---prefix-mode teacher_cache --teacher-cache-dir /path/to/teacher_cache
-
-# On-policy prefix second stage
---self-forcing
-
-# Full-history-gradient on-policy prefix second stage
---self-forcing --no-self-forcing-detach-cache
-```
-
-### Teacher Prefix Sampling
-
-Flags:
-
-```bash
---teacher-sample-steps 100
---teacher-sample-cfg-scale 1.0
---teacher-sample-cfg-schedule linear
---teacher-sample-cfg-schedule constant
-```
-
-These affect the teacher clean tokens used as prefixes in `teacher_forcing`
-mode and teacher cache generation. They are unused by the default `real` prefix
-mode and ignored by `--self-forcing`, because self-forcing prefixes come from
-the student autoregressive rollout.
-
-Suggested comparisons:
-
-```bash
-# Unguided teacher prefixes
---teacher-sample-cfg-scale 1.0
-
-# Guided teacher prefixes
---teacher-sample-cfg-scale 4.6
-
-# Cheaper teacher sampling
---teacher-sample-steps 25
---teacher-sample-steps 50
---teacher-sample-steps 100
-```
-
-### Teacher Prefix Cache
-
-Entry point:
-
-```bash
-distill_dmd2/cache_teacher_prefixes.py
-```
-
-Recommended full-dataset cache-generation flags:
-
-```bash
---cache-dir /path/to/teacher_cache
---data-path /path/to/ILSVRC2012_img_train.tar
-```
-
-Cache-generation throughput flag:
-
-```bash
---batch-size 256
-```
-
-Training flags:
-
-```bash
---prefix-mode teacher_cache
---teacher-cache-dir /path/to/teacher_cache
---teacher-cache-num-workers 4
-```
+The training path is real-prefix only. Each batch is encoded by the frozen VAE,
+and the frozen AR trunk builds per-token conditions from the real latent
+prefixes. Student generation, distribution matching, fake-score training, and
+the fake discriminator branch all use those real-prefix AR conditions.
 
 Behavior:
 
-- The cache stores teacher clean latent grids and labels.
-- The cache uses ImageNet labels from `--data-path` and writes one teacher
-  prefix per training example.
-- Cache generation defaults to 100 teacher sampling steps, teacher CFG 4.6,
-  bf16 autocast, and float16 storage.
-- On A100 80G, `--batch-size 256` is the recommended starting point.
-- Training still builds AR conditions online from the cached clean prefixes.
-- For 256x256, `patch_size=16`, and `latent_dim=16`, one float16 cached prefix
-  is 8192 bytes. A 1,281,167-sample ImageNet-scale cache is about 9.8 GiB for
-  latents and roughly 10-11 GiB including labels and metadata.
+- The AR condition prefix is always the clean VAE latent prefix from the current
+  real batch.
+- The frozen teacher AR trunk builds all training conditions from that real
+  prefix path.
 
 ### Distillation CFG
 
@@ -253,13 +120,12 @@ Flags:
 where it is applied inside the DMD loss and at sampling:
 
 - `symmetric` (default): guides the frozen teacher score, the one-step student
-  prediction, the fake score head (and its training loss), and student
-  sampling. The generator fixpoint stays at the conditional distribution and
-  CFG sharpens at sample time — the pre-`16ef65e` behavior with the better FID.
+  prediction, the fake score head and its training loss, and student sampling.
 - `teacher_only`: guides the frozen teacher diffusion head alone; the student
-  and fake score run unguided (DMD2-main placement semantics).
+  and fake score run unguided, matching DMD2-main placement semantics.
 
-When `--cfg-scale 1.0` the two modes are identical (no guidance to place).
+When `--cfg-scale 1.0`, the two modes are identical because there is no guidance
+to place.
 
 Suggested comparisons:
 
@@ -285,6 +151,7 @@ Flags:
 --token-sample-size -1
 --token-sample-size 64
 --token-sample-size 128
+--token-sample-size 256
 ```
 
 Behavior:
@@ -336,6 +203,8 @@ Behavior:
 - fake score head updates every step
 - discriminator updates every step
 - student generator updates every `dfake_gen_update_ratio` steps
+- on fake-score/discriminator-only steps, teacher CFG is not constructed for
+  the DMD teacher score path
 
 Suggested comparisons:
 
@@ -425,10 +294,6 @@ Suggested comparisons:
 --student-lr 1e-6 --fake-score-lr 1e-6 --disc-lr 1e-6
 --student-lr 2e-6 --fake-score-lr 2e-6 --disc-lr 2e-6
 --student-lr 5e-6 --fake-score-lr 5e-6 --disc-lr 2e-6
-
-# Self-forcing fine-tuning from a stage-1 checkpoint
---student-lr 5e-7 --fake-score-lr 1e-6 --disc-lr 1e-6
-
 --max-grad-norm 1.0
 --max-grad-norm 10.0
 ```
@@ -460,7 +325,7 @@ Flag:
 Behavior:
 
 - Distillation training disables the SphereAR `torch.compile` decorators by
-  default for both stage 1 and stage 2.
+  default.
 - `--compile-model` keeps those decorators active as an experimental ablation.
 - This ablation currently has known bugs in the distillation training path, so
   the recommended commands leave it off.
@@ -508,8 +373,7 @@ Save behavior:
 - If `--keep-freq > 0`, completed epochs divisible by `keep_freq` also write
   `$results_dir/epoch_{epoch}.pt`.
 - Checkpoints contain the student head, fake score head, optional discriminator,
-  all optimizer states, `epoch`, `step`, `self_forcing`, and CLI args.
-- Self-forcing checkpoints also contain the updated AR backbone.
+  all optimizer states, `epoch`, `step`, and CLI args.
 - `step` is an optimizer step after gradient accumulation, not a microbatch.
 
 Preview behavior:
@@ -536,15 +400,10 @@ TensorBoard behavior:
 
 Resume and initialization behavior:
 
-- `--resume /path/to/last.pt` fully resumes the same training stage.
+- `--resume /path/to/last.pt` fully resumes the same training run.
 - Full resume restores model weights, optimizer states, `epoch`, and `step`.
-- `--resume` requires the checkpoint stage to match the current CLI stage:
-  non-self-forcing resumes non-self-forcing, and self-forcing resumes
-  self-forcing.
 - `--init-from /path/to/last.pt` loads distillation model weights only and starts
   a fresh run from epoch 0 and step 0.
-- Use `--init-from` when starting self-forcing from a non-self-forcing stage-1
-  checkpoint.
 - `--resume` and `--init-from` are mutually exclusive.
 - When resuming inside an epoch, the dataloader skips the already consumed
   microbatches implied by `step`, `epoch`, and `grad_accum_steps`.
@@ -572,12 +431,12 @@ Flags:
 ```
 
 `distill_dmd2/sample_ddp.py` resolves the CFG regime from the checkpoint's
-training args by default, so the student is sampled the same way it was
-trained; the flags above override that per run. Under `--cfg-mode symmetric`
-the autoregressive student applies sample-space CFG (cond/null classes fed
-through the AR trunk, guidance combined on the student prediction). Under
-`--cfg-mode teacher_only` — or whenever `--cfg-scale 1.0` — sampling uses the
-conditional class path only.
+training args by default, so the student is sampled the same way it was trained;
+the flags above override that per run. Under `--cfg-mode symmetric`, the
+autoregressive student applies sample-space CFG with conditional and null
+classes fed through the AR trunk and guidance combined on the student
+prediction. Under `--cfg-mode teacher_only`, or whenever `--cfg-scale 1.0`,
+sampling uses the conditional class path only.
 
 ### Sampling Throughput
 
@@ -629,25 +488,19 @@ Flags:
 ```
 
 The teacher checkpoint provides the frozen AR trunk and VAE. The distilled
-checkpoint provides the one-step student head. Self-forcing checkpoints also
-provide an `ar_backbone` state dict, and `distill_dmd2/sample_ddp.py` loads it
-automatically.
-
-When a self-forcing run is initialized from a teacher-forcing distillation
-checkpoint without `ar_backbone`, the AR backbone remains the one loaded from
-`--teacher-ckpt`; the one-step head, fake score head, and discriminator are
-loaded from the distillation checkpoint.
+checkpoint provides the one-step student head.
 
 ## Recommended Minimal Sweep
 
 Start from:
 
 ```bash
---prefix-mode real
 --token-sample-size 256
 --cfg-scale 4.6
 --cfg-schedule linear
+--cfg-mode symmetric
 --disc-type resnet
+--gan-domain latent_grid
 --gan-weight 3e-3
 --dfake-gen-update-ratio 5
 ```
@@ -655,35 +508,17 @@ Start from:
 Then sweep one axis at a time:
 
 ```bash
-# Prefix mode
---prefix-mode real
---prefix-mode teacher_forcing
---prefix-mode teacher_cache --teacher-cache-dir /path/to/teacher_cache
---self-forcing
---self-forcing --no-self-forcing-detach-cache
-
 # Token positions
 --token-sample-size 32
 --token-sample-size 64
 --token-sample-size 128
 --token-sample-size -1
 
-# Teacher prefix sampling
---teacher-sample-steps 25
---teacher-sample-steps 50
---teacher-sample-steps 100
-
-# Clean-prefix noise
---prefix-mode real --prefix-noise-prob 0.1 --prefix-noise-t-min 0.9
---prefix-mode real --prefix-noise-prob 0.25 --prefix-noise-t-min 0.8
---prefix-mode real --prefix-noise-prob 0.5 --prefix-noise-t-min 0.8
---prefix-mode real --prefix-noise-schedule linear --prefix-noise-prob-start 0.0 --prefix-noise-prob 0.25 --prefix-noise-t-min 0.8
---prefix-mode real --prefix-noise-schedule linear --prefix-noise-prob-start 0.05 --prefix-noise-prob 0.5 --prefix-noise-t-min 0.8
-
 # CFG
 --cfg-scale 1.0
---cfg-scale 4.6 --cfg-schedule linear
---cfg-scale 4.6 --cfg-schedule constant
+--cfg-scale 4.6 --cfg-schedule linear --cfg-mode symmetric
+--cfg-scale 4.6 --cfg-schedule linear --cfg-mode teacher_only
+--cfg-scale 4.6 --cfg-schedule constant --cfg-mode symmetric
 
 # GAN strength
 --gan-domain image --gan-weight 3e-3
