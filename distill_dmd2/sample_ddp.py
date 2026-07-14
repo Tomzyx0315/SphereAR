@@ -19,7 +19,7 @@ from tqdm import tqdm
 from SphereAR.model import create_model, get_model_args
 from SphereAR.utils import requires_grad
 from distill_dmd2.distiller import SphereARDMD2Distiller
-from distill_dmd2.heads import OneStepHead
+from distill_dmd2.heads import OneStepHead, load_one_step_head_state_dict
 
 
 def safe_path_part(value):
@@ -77,11 +77,13 @@ def main(args):
     teacher = load_teacher(args, device)
     student_head = OneStepHead(teacher.head).to(device)
     checkpoint = torch.load(args.distill_ckpt, map_location="cpu", weights_only=False)
-    student_head.load_state_dict(checkpoint["student_head"], strict=True)
+    load_one_step_head_state_dict(
+        student_head, checkpoint["student_head"], source=args.distill_ckpt
+    )
     student_head.eval()
 
-    # Resolve CFG regime. Prefer values baked into the checkpoint's training args
-    # so sampling matches how the student was trained; CLI flags override.
+    # Resolve student sampling CFG controls. Prefer values baked into the
+    # checkpoint's training args; CLI flags override for scale sweeps.
     ckpt_args = checkpoint.get("args", None)
 
     def _from_ckpt(name, default):
@@ -89,8 +91,10 @@ def main(args):
             return getattr(ckpt_args, name)
         return default
 
-    cfg_mode = (
-        args.cfg_mode if args.cfg_mode is not None else _from_ckpt("cfg_mode", "symmetric")
+    student_sample_cfg_mode = (
+        args.student_sample_cfg_mode
+        if args.student_sample_cfg_mode is not None
+        else _from_ckpt("student_sample_cfg_mode", "x_space")
     )
     cfg_scale = (
         args.cfg_scale if args.cfg_scale is not None else _from_ckpt("cfg_scale", 4.6)
@@ -100,9 +104,13 @@ def main(args):
         if args.cfg_schedule is not None
         else _from_ckpt("cfg_schedule", "linear")
     )
+    if args.cfg_schedule is None and cfg_schedule == "random":
+        cfg_schedule = "linear"
     if rank == 0:
         print(
-            f"Sampling CFG: mode={cfg_mode} scale={cfg_scale} schedule={cfg_schedule}"
+            "Sampling CFG: "
+            f"student_sample_cfg_mode={student_sample_cfg_mode} "
+            f"scale={cfg_scale} schedule={cfg_schedule}"
         )
 
     distiller = SphereARDMD2Distiller(
@@ -112,12 +120,18 @@ def main(args):
         discriminator=None,
         cfg_scale=cfg_scale,
         cfg_schedule=cfg_schedule,
-        cfg_mode=cfg_mode,
+        teacher_score_cfg=False,
+        fake_score_cfg=False,
+        student_sample_cfg_mode=student_sample_cfg_mode,
     )
 
     model_string_name = args.model.replace("/", "-")
     ckpt_string_name = checkpoint_string(args.distill_ckpt)
-    cfg_tag = f"cfg-{cfg_scale}-{cfg_schedule}-" if cfg_scale > 1.0 else ""
+    cfg_tag = (
+        f"cfg-{cfg_scale}-{cfg_schedule}-{student_sample_cfg_mode}-"
+        if cfg_scale > 1.0
+        else ""
+    )
     folder_name = (
         f"{model_string_name}-dmd2-{ckpt_string_name}-size-{args.image_size}-"
         f"{cfg_tag}"
@@ -192,11 +206,14 @@ if __name__ == "__main__":
     parser.add_argument("--per-proc-batch-size", type=int, default=32)
     parser.add_argument("--num-fid-samples", type=int, default=50000)
     parser.add_argument(
-        "--cfg-mode",
+        "--student-sample-cfg-mode",
         type=str,
         default=None,
-        choices=["symmetric", "teacher_only"],
-        help="Override the CFG regime; defaults to the checkpoint's training value.",
+        choices=["none", "x_space", "adapter"],
+        help=(
+            "Override student sample CFG conditioning; defaults to the checkpoint's "
+            "training value."
+        ),
     )
     parser.add_argument(
         "--cfg-scale",

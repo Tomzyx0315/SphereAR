@@ -11,13 +11,13 @@ The student head and fake score head are both initialized from the teacher diffu
 The generator objective is the weighted sum of:
 
 - Distribution matching loss: generated latents are noised at a random timestep, then scored by the frozen teacher diffusion head and a trainable fake score head. Their predicted clean-latent gap defines the DMD gradient surrogate used to update the one-step student.
-- GAN generator loss: generated samples are evaluated by a class-conditional discriminator. The default domain is the full latent grid (`--gan-domain latent_grid`); `--gan-domain image` (decoded images), `--gan-domain latent_token`, and `--gan-domain none` are available. Latent GAN domains can enable DMD2-style diffusion-GAN input noising with `--diffusion-gan`.
+- GAN generator loss: generated samples are evaluated by a class-conditional discriminator. The default domain is the full latent grid (`--gan-domain latent_grid`); `--gan-domain image` (decoded images) and `--gan-domain none` are also available. Latent-grid GAN can enable DMD2-style diffusion-GAN input noising with `--diffusion-gan`.
 
 The fake score head is trained online on generated latents. The discriminator is trained on real ImageNet images with their dataset labels and decoded student samples with the same class labels as the real-prefix batch. The same generated batch is reused for the student update, fake score update, and discriminator fake branch.
 
-Classifier-free guidance has two controls. `--cfg-scale` with `--cfg-schedule` sets the guidance strength inside the DMD loss, and `--cfg-mode` chooses where that guidance is applied. `--cfg-mode symmetric` (default) guides the one-step student prediction, fake score head, and sampling in addition to the frozen teacher score. `--cfg-mode teacher_only` follows DMD2-main placement, guiding the frozen teacher score alone while the student and fake score run unguided. The recommended setting is `--cfg-scale 4.6 --cfg-schedule linear --cfg-mode symmetric`.
+Classifier-free guidance uses separate controls. `--cfg-scale` with `--cfg-schedule` sets the guidance strength. Training supports `linear`, `constant`, and `random`; `random` treats `--cfg-scale` as an upper bound and samples per-token CFG strengths from `[1, cfg_scale]`. `--teacher-score-cfg` controls whether the frozen teacher score uses cond/null CFG in the DMD loss. `--fake-score-cfg` controls whether the trainable fake score head uses cond/null CFG. `--student-sample-cfg-mode` controls how the one-step student receives guidance: `none` uses only the conditional branch, `x_space` combines cond/null student predictions in latent space, and `adapter` feeds the CFG scale into the conditional student through a zero-initialized adapter.
 
-`--token-sample-size` subsamples raster positions for the distribution matching and fake score losses. It also controls the sampled positions for `--gan-domain latent_token`; image and latent-grid GANs still use the full generated grid.
+Distribution matching and fake-score losses always use all raster positions.
 
 Implemented entry points:
 
@@ -119,10 +119,13 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --dm-weight 1.0 \
   --gan-weight 3e-3 \
   --dfake-gen-update-ratio 5 \
-  --token-sample-size 256 \
   --cfg-scale 4.6 \
   --cfg-schedule linear \
+  --teacher-score-cfg \
+  --fake-score-cfg \
+  --student-sample-cfg-mode x_space \
   --gan-domain latent_grid \
+  --diffusion-gan \
   --disc-type resnet \
   --disc-dim 64 \
   --gan-loss non-saturating \
@@ -135,13 +138,10 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --mixed-precision bf16
 ```
 
-Multi-node example:
+Multi-node launch uses the same training flags as the single-node command. Add
+the usual `torchrun` rendezvous arguments, for example:
 
 ```bash
-export DATA_PATH=/path/to/ILSVRC2012_img_train.tar
-export TEACHER_CKPT=/path/to/SphereAR_B.pt
-export RESULT_DIR=/path/to/runs/spherear_b_dmd2
-export MODEL=SphereAR-B
 export WORKER_NUM=2
 export NODE_RANK=0
 export WORKER_0_HOST=master.host
@@ -153,35 +153,7 @@ torchrun --nproc_per_node=8 \
   --master_addr=$WORKER_0_HOST \
   --master_port=$WORKER_0_PORT \
   distill_dmd2/train.py \
-  --teacher-ckpt $TEACHER_CKPT \
-  --data-path $DATA_PATH \
-  --results-dir $RESULT_DIR \
-  --model $MODEL \
-  --image-size 256 \
-  --patch-size 16 \
-  --latent-dim 16 \
-  --global-batch-size 512 \
-  --grad-accum-steps 1 \
-  --student-lr 2e-6 \
-  --fake-score-lr 2e-6 \
-  --disc-lr 2e-6 \
-  --dm-weight 1.0 \
-  --gan-weight 3e-3 \
-  --dfake-gen-update-ratio 5 \
-  --token-sample-size 256 \
-  --cfg-scale 4.6 \
-  --cfg-schedule linear \
-  --gan-domain latent_grid \
-  --disc-type resnet \
-  --disc-dim 64 \
-  --gan-loss non-saturating \
-  --log-every 50 \
-  --ckpt-every 1000 \
-  --preview-every 1000 \
-  --preview-num 16 \
-  --preview-batch-size 8 \
-  --tensorboard \
-  --mixed-precision bf16
+  ...
 ```
 
 Training writes checkpoints to:
@@ -198,38 +170,7 @@ Distillation training disables SphereAR `torch.compile` decorators by default. U
 Resume from an existing run with optimizer, epoch, and step restored:
 
 ```bash
-torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
-  distill_dmd2/train.py \
-  --teacher-ckpt $TEACHER_CKPT \
-  --data-path $DATA_PATH \
-  --results-dir $RESULT_DIR \
-  --resume $RESULT_DIR/last.pt \
-  --model $MODEL \
-  --image-size 256 \
-  --patch-size 16 \
-  --latent-dim 16 \
-  --global-batch-size 512 \
-  --grad-accum-steps 1 \
-  --student-lr 2e-6 \
-  --fake-score-lr 2e-6 \
-  --disc-lr 2e-6 \
-  --dm-weight 1.0 \
-  --gan-weight 3e-3 \
-  --dfake-gen-update-ratio 5 \
-  --token-sample-size 256 \
-  --cfg-scale 4.6 \
-  --cfg-schedule linear \
-  --gan-domain latent_grid \
-  --disc-type resnet \
-  --disc-dim 64 \
-  --gan-loss non-saturating \
-  --log-every 50 \
-  --ckpt-every 1000 \
-  --preview-every 1000 \
-  --preview-num 16 \
-  --preview-batch-size 8 \
-  --tensorboard \
-  --mixed-precision bf16
+  --resume $RESULT_DIR/last.pt
 ```
 
 Use `--init-from /path/to/last.pt` to initialize model weights from another distillation run while starting a fresh run from step 0.
@@ -257,6 +198,9 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --latent-dim 16 \
   --per-proc-batch-size 32 \
   --num-fid-samples 50000 \
+  --cfg-scale 4.6 \
+  --cfg-schedule linear \
+  --student-sample-cfg-mode x_space \
   --mixed-precision bf16 \
   --to-npz
 ```

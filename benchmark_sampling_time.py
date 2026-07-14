@@ -21,7 +21,7 @@ if parse_early_flags().no_compile:
 from SphereAR.model import create_model, get_model_args  # noqa: E402
 from SphereAR.utils import requires_grad  # noqa: E402
 from distill_dmd2.distiller import SphereARDMD2Distiller  # noqa: E402
-from distill_dmd2.heads import OneStepHead  # noqa: E402
+from distill_dmd2.heads import OneStepHead, load_one_step_head_state_dict  # noqa: E402
 
 CFG_SCALES = [1.0, 4.5]
 
@@ -66,7 +66,9 @@ def load_distill_sampler(args, device):
 
     student_head = OneStepHead(teacher.head).to(device)
     checkpoint = torch.load(args.distill_ckpt, map_location="cpu", weights_only=False)
-    student_head.load_state_dict(checkpoint["student_head"], strict=True)
+    load_one_step_head_state_dict(
+        student_head, checkpoint["student_head"], source=args.distill_ckpt
+    )
     student_head.eval()
     requires_grad(student_head, False)
     print(f"Loaded distill student_head from {args.distill_ckpt}")
@@ -78,7 +80,9 @@ def load_distill_sampler(args, device):
         discriminator=None,
         cfg_scale=1.0,
         cfg_schedule=args.cfg_schedule,
-        cfg_mode=args.cfg_mode,
+        teacher_score_cfg=False,
+        fake_score_cfg=False,
+        student_sample_cfg_mode=args.student_sample_cfg_mode,
     )
     return distiller
 
@@ -329,7 +333,8 @@ def main(args):
         "Benchmark config: "
         f"num_images={args.num_images}, batch_size=1, "
         f"decode_batch_size=1, cfg_scales={CFG_SCALES}, "
-        f"cfg_schedule={args.cfg_schedule}, cfg_mode={args.cfg_mode}, "
+        f"cfg_schedule={args.cfg_schedule}, "
+        f"student_sample_cfg_mode={args.student_sample_cfg_mode}, "
         f"precision={args.mixed_precision}"
     )
     print(
@@ -399,11 +404,11 @@ if __name__ == "__main__":
         "--cfg-schedule", type=str, default="linear", choices=["linear", "constant"]
     )
     parser.add_argument(
-        "--cfg-mode",
+        "--student-sample-cfg-mode",
         type=str,
-        default="symmetric",
-        choices=["symmetric", "teacher_only"],
-        help="CFG mode for distill_dmd2 student sampling.",
+        default="x_space",
+        choices=["none", "x_space", "adapter"],
+        help="Student sample CFG conditioning for distill_dmd2 sampling.",
     )
     parser.add_argument("--seed", type=int, default=99)
     parser.add_argument("--class-id", type=int, default=-1)

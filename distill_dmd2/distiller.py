@@ -19,7 +19,9 @@ class SphereARDMD2Distiller:
         discriminator,
         cfg_scale=1.0,
         cfg_schedule="linear",
-        cfg_mode="symmetric",
+        teacher_score_cfg=True,
+        fake_score_cfg=True,
+        student_sample_cfg_mode="x_space",
         gan_loss_type="non-saturating",
         dm_eps=1e-6,
     ):
@@ -29,9 +31,15 @@ class SphereARDMD2Distiller:
         self.discriminator = discriminator
         self.cfg_scale = cfg_scale
         self.cfg_schedule = cfg_schedule
-        if cfg_mode not in ("symmetric", "teacher_only"):
-            raise ValueError(f"Unknown cfg mode: {cfg_mode}")
-        self.cfg_mode = cfg_mode
+        self.teacher_score_cfg = teacher_score_cfg
+        self.fake_score_cfg = fake_score_cfg
+        if cfg_schedule not in ("linear", "constant", "random"):
+            raise ValueError(f"Unknown cfg schedule: {cfg_schedule}")
+        if student_sample_cfg_mode not in ("none", "x_space", "adapter"):
+            raise ValueError(
+                f"Unknown student sample CFG mode: {student_sample_cfg_mode}"
+            )
+        self.student_sample_cfg_mode = student_sample_cfg_mode
         self.gan_loss_type = gan_loss_type
         self.dm_eps = dm_eps
 
@@ -40,19 +48,18 @@ class SphereARDMD2Distiller:
         return next(self.teacher.parameters()).device
 
     @property
-    def teacher_score_cfg_mult(self):
+    def cfg_mult(self):
         return 2 if self.cfg_scale > 1.0 else 1
 
     @property
-    def student_fake_cfg(self):
-        """Whether the student generator and fake score also use CFG.
+    def student_x_space_cfg(self):
+        """Whether the student generator and sampling use x-space CFG."""
+        return self.student_sample_cfg_mode == "x_space"
 
-        ``symmetric`` restores the pre-16ef65e behavior where CFG guides the
-        student sample-space prediction, the fake score, and sampling in
-        addition to the teacher score. ``teacher_only`` follows DMD2-main and
-        guides the frozen teacher score alone.
-        """
-        return self.cfg_mode == "symmetric"
+    @property
+    def student_adapter_cfg(self):
+        """Whether the student generator receives CFG scale through its adapter."""
+        return self.student_sample_cfg_mode == "adapter"
 
     def _cfg_at_pos(self, pos):
         if self.cfg_scale <= 1.0:
@@ -62,42 +69,63 @@ class SphereARDMD2Distiller:
         if self.cfg_schedule == "linear":
             seq_len = self.teacher.h * self.teacher.w
             return 1.0 + (self.cfg_scale - 1.0) * pos / seq_len
+        if self.cfg_schedule == "random":
+            return None
         raise ValueError(f"Unknown cfg schedule: {self.cfg_schedule}")
 
-    def _combine_teacher_score_cfg(self, tensor, pos):
-        if self.teacher_score_cfg_mult == 1:
+    def _combine_cfg(self, tensor, pos, cfg_values=None):
+        if self.cfg_mult == 1:
             return tensor
         cond, uncond = torch.chunk(tensor, 2, dim=0)
-        cfg = self._cfg_at_pos(pos)
+        if cfg_values is None:
+            cfg_values = self._cfg_tensor(pos, cond.shape[0], cond.device)
+        cfg = cfg_values.to(device=tensor.device, dtype=tensor.dtype)
+        cfg = cfg.view(cfg.shape[0], *([1] * (tensor.ndim - 1)))
         return uncond + cfg * (cond - uncond)
 
-    def _student_step(self, noise, cond, pos):
+    def _cfg_tensor(self, pos, bsz, device):
+        if self.cfg_scale <= 1.0:
+            value = 1.0
+        elif self.cfg_schedule == "random":
+            return 1.0 + (self.cfg_scale - 1.0) * torch.rand(
+                (bsz,), device=device, dtype=torch.float32
+            )
+        else:
+            value = self._cfg_at_pos(pos)
+        return torch.full((bsz,), float(value), device=device, dtype=torch.float32)
+
+    def _student_step(self, noise, cond, pos, cfg_values=None):
         student_head = (
             self.student_head if torch.is_grad_enabled() else unwrap_model(self.student_head)
         )
-        if self.student_fake_cfg and self.teacher_score_cfg_mult == 2:
+        if cfg_values is None:
+            cfg_values = self._cfg_tensor(pos, noise.shape[0], noise.device)
+        cfg_value = None
+        if self.student_adapter_cfg:
+            cfg_value = cfg_values
+        if self.student_x_space_cfg and self.cfg_mult == 2:
             noise = torch.cat([noise, noise], dim=0)
-        pred = student_head(noise, cond)
-        if self.student_fake_cfg:
-            pred = self._combine_teacher_score_cfg(pred, pos)
+        pred = student_head(noise, cond, cfg_scale=cfg_value)
+        if self.student_x_space_cfg:
+            pred = self._combine_cfg(pred, pos, cfg_values=cfg_values)
         pred = self.teacher.vae.normalize(pred.view(pred.shape[0], 1, -1))
         return pred
 
     def _student_conditions(self, conds, bsz):
         """Conditions consumed by the student generator.
 
-        In ``symmetric`` mode the student runs its own CFG, so it needs the
-        full cond/null cond stack (``2*bsz``). In ``teacher_only`` mode it only
-        uses the conditional half.
+        In ``x_space`` mode the student runs cond/null CFG, so it needs the
+        full cond/null condition stack (``2*bsz``). In ``none`` and ``adapter``
+        modes it only uses the conditional half.
         """
-        if self.student_fake_cfg:
+        if self.student_x_space_cfg:
             return conds
         return self._conditional_conditions(conds, bsz)
 
     def _conditional_conditions(self, conds, bsz):
         if conds.shape[0] == bsz:
             return conds
-        if self.teacher_score_cfg_mult == 2 and conds.shape[0] == 2 * bsz:
+        if conds.shape[0] == 2 * bsz:
             return conds[:bsz]
         raise ValueError(
             f"Condition batch {conds.shape[0]} is incompatible with latent batch {bsz}."
@@ -117,9 +145,10 @@ class SphereARDMD2Distiller:
     @torch.no_grad()
     def prefix_conditions(self, class_id, prefix_latents, teacher_score_cfg=True):
         teacher = self.teacher
+        use_teacher_cfg = self.teacher_score_cfg and teacher_score_cfg
         cfg_mult = (
-            self.teacher_score_cfg_mult
-            if (teacher_score_cfg or self.student_fake_cfg)
+            self.cfg_mult
+            if (use_teacher_cfg or self.fake_score_cfg or self.student_x_space_cfg)
             else 1
         )
         if cfg_mult == 2:
@@ -148,6 +177,7 @@ class SphereARDMD2Distiller:
         seq_len = self.teacher.h * self.teacher.w
         student_conds = self._student_conditions(conds, bsz)
         latents = []
+        cfg_values = []
         head_context = nullcontext() if requires_grad else torch.no_grad()
         with head_context:
             for pos in range(seq_len):
@@ -155,8 +185,10 @@ class SphereARDMD2Distiller:
                 noise = torch.randn(
                     bsz, self.teacher.latent_dim, device=class_id.device
                 )
-                latents.append(self._student_step(noise, cond, pos))
-        return torch.cat(latents, dim=1)
+                cfg_for_pos = self._cfg_tensor(pos, bsz, class_id.device)
+                latents.append(self._student_step(noise, cond, pos, cfg_for_pos))
+                cfg_values.append(cfg_for_pos)
+        return torch.cat(latents, dim=1), torch.stack(cfg_values, dim=1)
 
     def generate_latents_real_prefix(
         self,
@@ -170,14 +202,16 @@ class SphereARDMD2Distiller:
         conds = self.prefix_conditions(
             class_id, real_latents, teacher_score_cfg=teacher_score_cfg
         )
-        latents = self._generate_from_conditions(class_id, conds, requires_grad)
-        return latents, conds
+        latents, cfg_values = self._generate_from_conditions(
+            class_id, conds, requires_grad
+        )
+        return latents, conds, cfg_values
 
     @torch.no_grad()
     def generate_latents_autoregressive(self, class_id):
         """Generate a full latent grid by feeding student tokens back to the AR trunk."""
         teacher = self.teacher
-        cfg_mult = self.teacher_score_cfg_mult if self.student_fake_cfg else 1
+        cfg_mult = self.cfg_mult if self.student_x_space_cfg else 1
         if cfg_mult == 2:
             cond_null = torch.ones_like(class_id) * teacher.num_classes
             class_for_ar = torch.cat([class_id, cond_null], dim=0)
@@ -209,12 +243,13 @@ class SphereARDMD2Distiller:
             conds.append(cond_flat)
             student_cond = (
                 cond_flat[:act_bsz]
-                if (cfg_mult == 2 and not self.student_fake_cfg)
+                if (cfg_mult == 2 and not self.student_x_space_cfg)
                 else cond_flat
             )
 
             noise = torch.randn(act_bsz, teacher.latent_dim, device=class_id.device)
-            pred = self._student_step(noise, student_cond, pos)
+            cfg_for_pos = self._cfg_tensor(pos, act_bsz, class_id.device)
+            pred = self._student_step(noise, student_cond, pos, cfg_for_pos)
             latents.append(pred)
             last_pred = pred if cfg_mult == 1 else torch.cat([pred, pred], dim=0)
 
@@ -237,8 +272,10 @@ class SphereARDMD2Distiller:
     def decode_latents(self, latents):
         return self.teacher.vae.decode(latents)
 
-    def _score_x0_prediction(self, score_head, x_t, t, cond, pos, use_cfg=False):
-        if use_cfg and self.teacher_score_cfg_mult == 2:
+    def _score_x0_prediction(
+        self, score_head, x_t, t, cond, pos, use_cfg=False, cfg_values=None
+    ):
+        if use_cfg and self.cfg_mult == 2:
             x_t_in = torch.cat([x_t, x_t], dim=0)
             t_in = torch.cat([t, t], dim=0)
         else:
@@ -246,22 +283,28 @@ class SphereARDMD2Distiller:
             t_in = t
         velocity = score_head(x_t_in, t_in, cond)
         if use_cfg:
-            velocity = self._combine_teacher_score_cfg(velocity, pos)
+            velocity = self._combine_cfg(velocity, pos, cfg_values=cfg_values)
         return x_t + (1.0 - t.view(-1, 1)) * velocity
 
-    def _select_positions(self, generated_latents, conds, position_indices):
-        if position_indices is None:
-            seq_len = generated_latents.shape[1]
-            positions = torch.arange(seq_len, device=generated_latents.device)
-            return generated_latents, conds, positions
-        positions = position_indices.to(generated_latents.device)
-        return generated_latents[:, positions, :], conds[:, positions, :], positions
+    def _select_cfg_values(self, cfg_values, bsz, num_pos, device):
+        if cfg_values is None:
+            return None
+        if cfg_values.ndim != 2 or cfg_values.shape[0] != bsz:
+            raise ValueError(
+                f"CFG values must have shape [batch, positions], got {cfg_values.shape}."
+            )
+        if cfg_values.shape[1] != num_pos:
+            raise ValueError(
+                f"CFG values have {cfg_values.shape[1]} positions, expected {num_pos}."
+            )
+        return cfg_values.to(device)
 
-    def distribution_matching_loss(self, generated_latents, conds, position_indices=None):
-        generated_latents, conds, positions = self._select_positions(
-            generated_latents, conds, position_indices
-        )
+    def distribution_matching_loss(self, generated_latents, conds, cfg_values=None):
         bsz, num_pos, latent_dim = generated_latents.shape
+        positions = torch.arange(num_pos, device=generated_latents.device)
+        cfg_values = self._select_cfg_values(
+            cfg_values, bsz, num_pos, generated_latents.device
+        )
         x = generated_latents.permute(1, 0, 2).reshape(num_pos * bsz, latent_dim)
         x_detached = x.detach()
 
@@ -272,31 +315,40 @@ class SphereARDMD2Distiller:
 
             teacher_head = self.teacher.head
             fake_head = unwrap_model(self.fake_score_head)
-            cond_by_branch = None
-            cond_token_major = None
-            if self.teacher_score_cfg_mult == 2:
+            has_null_conditions = conds.shape[0] == 2 * bsz
+            if has_null_conditions:
                 cond_by_branch = conds.reshape(2, bsz, num_pos, -1)
             else:
                 cond_token_major = conds.permute(1, 0, 2).reshape(num_pos * bsz, -1)
+            use_teacher_cfg = self.teacher_score_cfg and self.cfg_mult == 2
+            use_fake_cfg = self.fake_score_cfg and self.cfg_mult == 2
 
             real_x0 = []
             fake_x0 = []
             for pos_idx, pos_tensor in enumerate(positions):
                 pos = int(pos_tensor.item())
                 token_slice = slice(pos_idx * bsz, (pos_idx + 1) * bsz)
-                if self.teacher_score_cfg_mult == 2:
+                cfg_for_pos = (
+                    cfg_values[:, pos_idx] if cfg_values is not None else None
+                )
+                if has_null_conditions:
                     cond_cond = cond_by_branch[0, :, pos_idx, :]
-                    cond_teacher = torch.cat(
-                        [
-                            cond_cond,
-                            cond_by_branch[1, :, pos_idx, :],
-                        ],
-                        dim=0,
-                    )
+                    cond_uncond = cond_by_branch[1, :, pos_idx, :]
                 else:
                     cond_cond = cond_token_major[token_slice]
+                    cond_uncond = None
+                if use_teacher_cfg:
+                    if cond_uncond is None:
+                        raise ValueError("Teacher score CFG requires null conditions.")
+                    cond_teacher = torch.cat([cond_cond, cond_uncond], dim=0)
+                else:
                     cond_teacher = cond_cond
-                fake_cond = cond_teacher if self.student_fake_cfg else cond_cond
+                if use_fake_cfg:
+                    if cond_uncond is None:
+                        raise ValueError("Fake score CFG requires null conditions.")
+                    fake_cond = torch.cat([cond_cond, cond_uncond], dim=0)
+                else:
+                    fake_cond = cond_cond
                 real_x0.append(
                     self._score_x0_prediction(
                         teacher_head.net,
@@ -304,7 +356,8 @@ class SphereARDMD2Distiller:
                         t[token_slice],
                         cond_teacher,
                         pos,
-                        use_cfg=True,
+                        use_cfg=use_teacher_cfg,
+                        cfg_values=cfg_for_pos,
                     )
                 )
                 fake_x0.append(
@@ -314,7 +367,8 @@ class SphereARDMD2Distiller:
                         t[token_slice],
                         fake_cond,
                         pos,
-                        use_cfg=self.student_fake_cfg,
+                        use_cfg=use_fake_cfg,
+                        cfg_values=cfg_for_pos,
                     )
                 )
 
@@ -331,10 +385,7 @@ class SphereARDMD2Distiller:
             "dm_real_fake_gap": (real_x0 - fake_x0).abs().mean().detach(),
         }
 
-    def fake_score_loss(self, generated_latents, conds, position_indices=None):
-        generated_latents, conds, _positions = self._select_positions(
-            generated_latents, conds, position_indices
-        )
+    def fake_score_loss(self, generated_latents, conds):
         bsz, num_pos, latent_dim = generated_latents.shape
         x = (
             generated_latents.detach()
@@ -346,7 +397,8 @@ class SphereARDMD2Distiller:
         x_t = (1.0 - t.view(-1, 1)) * noise + t.view(-1, 1) * x
         target_velocity = x - noise
 
-        if self.student_fake_cfg and self.teacher_score_cfg_mult == 2:
+        use_fake_cfg = self.fake_score_cfg and self.cfg_mult == 2
+        if use_fake_cfg:
             cond_by_branch = conds.reshape(2, bsz, num_pos, -1)
             cond = torch.cat(
                 [

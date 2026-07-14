@@ -152,70 +152,13 @@ class ProjectionLatentGridDiscriminator(nn.Module):
         return self.net(x, labels, timesteps)
 
 
-class ProjectionLatentTokenDiscriminator(nn.Module):
-    """Class- and position-conditional discriminator over individual tokens."""
-
-    requires_labels = True
-    requires_positions = True
-
-    def __init__(
-        self,
-        latent_dim,
-        num_positions,
-        num_classes,
-        hidden_dim=256,
-        time_conditioned=False,
-    ):
-        super().__init__()
-        self.num_positions = num_positions
-        self.time_conditioned = time_conditioned
-        self.requires_time = time_conditioned
-        self.input_proj = spectral_norm(nn.Linear(latent_dim, hidden_dim))
-        self.hidden = nn.Sequential(
-            nn.LeakyReLU(0.2, inplace=True),
-            spectral_norm(nn.Linear(hidden_dim, hidden_dim)),
-            nn.LeakyReLU(0.2, inplace=True),
-        )
-        self.final_linear = spectral_norm(nn.Linear(hidden_dim, 1))
-        self.class_embed = nn.Embedding(num_classes, hidden_dim)
-        self.position_embed = nn.Embedding(num_positions, hidden_dim)
-        if time_conditioned:
-            self.time_embed = nn.Sequential(
-                nn.Linear(1, hidden_dim),
-                nn.SiLU(),
-                nn.Linear(hidden_dim, hidden_dim),
-            )
-        nn.init.normal_(self.class_embed.weight, mean=0.0, std=0.02)
-        nn.init.normal_(self.position_embed.weight, mean=0.0, std=0.02)
-
-    def forward(self, tokens, labels, positions, timesteps=None):
-        if labels is None or positions is None:
-            raise ValueError("Latent-token discriminator requires labels and positions.")
-        if self.time_conditioned and timesteps is None:
-            raise ValueError("Time-conditioned discriminator requires timesteps.")
-        h = self.input_proj(tokens)
-        if self.time_conditioned:
-            timesteps = timesteps.to(device=h.device, dtype=torch.float32).reshape(-1, 1)
-            h = h + self.time_embed(timesteps).to(dtype=h.dtype)
-        h = self.hidden(h)
-        logits = self.final_linear(h)
-        cond = self.class_embed(labels) + self.position_embed(positions)
-        projection = (cond * h).sum(dim=1, keepdim=True)
-        return logits + projection / math.sqrt(h.shape[1])
-
-
 def unwrap_model(model):
     return model.module if hasattr(model, "module") else model
 
 
-def discriminator_forward(discriminator, inputs, labels=None, positions=None, timesteps=None):
+def discriminator_forward(discriminator, inputs, labels=None, timesteps=None):
     module = unwrap_model(discriminator)
-    requires_positions = getattr(module, "requires_positions", False)
     requires_time = getattr(module, "requires_time", False)
-    if requires_positions and requires_time:
-        return discriminator(inputs, labels, positions, timesteps)
-    if requires_positions:
-        return discriminator(inputs, labels, positions)
     if getattr(module, "requires_labels", False) and requires_time:
         return discriminator(inputs, labels, timesteps)
     if getattr(module, "requires_labels", False):
@@ -241,14 +184,6 @@ def build_discriminator(
             grid_size=image_size // patch_size,
             num_classes=num_classes,
             base_channels=disc_dim,
-            time_conditioned=diffusion_gan,
-        )
-    if gan_domain == "latent_token":
-        return ProjectionLatentTokenDiscriminator(
-            latent_dim=latent_dim,
-            num_positions=(image_size // patch_size) ** 2,
-            num_classes=num_classes,
-            hidden_dim=max(128, disc_dim * 4),
             time_conditioned=diffusion_gan,
         )
     if gan_domain != "image":

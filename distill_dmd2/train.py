@@ -40,7 +40,11 @@ from distill_dmd2.gan import (
     discriminator_loss,
     generator_loss,
 )
-from distill_dmd2.heads import FakeScoreHead, OneStepHead
+from distill_dmd2.heads import (
+    FakeScoreHead,
+    OneStepHead,
+    load_one_step_head_state_dict,
+)
 
 
 def set_module_requires_grad(module, flag):
@@ -152,8 +156,11 @@ def save_preview_samples(args, distiller, step, device, ptdtype, logger, tb_writ
     student = unwrap_model(distiller.student_head)
     teacher_was_training = distiller.teacher.training
     student_was_training = student.training
+    old_cfg_schedule = distiller.cfg_schedule
     distiller.teacher.eval()
     student.eval()
+    if distiller.cfg_schedule == "random":
+        distiller.cfg_schedule = "linear"
 
     saved_images = []
     preview_batch_size = args.preview_batch_size
@@ -192,6 +199,7 @@ def save_preview_samples(args, distiller, step, device, ptdtype, logger, tb_writ
             tb_writer.add_image("images/fixed_samples", grid_tensor, step)
         logger.info(f"Saved {len(saved_images)} preview samples to {step_dir}")
     finally:
+        distiller.cfg_schedule = old_cfg_schedule
         distiller.teacher.train(teacher_was_training)
         student.train(student_was_training)
 
@@ -206,7 +214,9 @@ def load_distill_weights(
     source,
     require_stage_match,
 ):
-    unwrap_model(student_head).load_state_dict(checkpoint["student_head"], strict=True)
+    load_one_step_head_state_dict(
+        unwrap_model(student_head), checkpoint["student_head"], source=source
+    )
     unwrap_model(fake_score_head).load_state_dict(
         checkpoint["fake_score_head"], strict=True
     )
@@ -352,38 +362,16 @@ def ddp_sync_context(modules, sync_gradients):
     return stack
 
 
-def discriminator_for_generator(
-    discriminator, fake_inputs, fake_classes, positions=None, timesteps=None
-):
+def discriminator_for_generator(discriminator, fake_inputs, fake_classes, timesteps=None):
     disc = unwrap_model(discriminator)
     was_training = disc.training
     set_module_requires_grad(disc, False)
     disc.eval()
-    logits_fake = discriminator_forward(
-        disc, fake_inputs, fake_classes, positions, timesteps
-    )
+    logits_fake = discriminator_forward(disc, fake_inputs, fake_classes, timesteps)
     if was_training:
         disc.train()
     set_module_requires_grad(disc, True)
     return logits_fake
-
-
-def sample_position_indices(seq_len, sample_size, device):
-    if sample_size <= 0 or sample_size >= seq_len:
-        return None
-    return torch.randperm(seq_len, device=device)[:sample_size].sort().values
-
-
-def token_gan_inputs(latents, classes, position_indices):
-    bsz, seq_len, latent_dim = latents.shape
-    if position_indices is None:
-        positions = torch.arange(seq_len, device=latents.device)
-    else:
-        positions = position_indices.to(latents.device)
-    tokens = latents[:, positions, :].reshape(-1, latent_dim)
-    labels = classes[:, None].expand(-1, positions.shape[0]).reshape(-1)
-    flat_positions = positions[None, :].expand(bsz, -1).reshape(-1)
-    return tokens, labels, flat_positions
 
 
 def diffusion_gan_noise(args, inputs):
@@ -396,19 +384,15 @@ def diffusion_gan_noise(args, inputs):
     return t * inputs + (1.0 - t) * torch.randn_like(inputs), timesteps
 
 
-def gan_inputs(args, distiller, images, latents, classes, position_indices):
+def gan_inputs(args, distiller, images, latents, classes):
     if args.gan_domain == "none":
-        return None, None, None, None
+        return None, None, None
     if args.gan_domain == "image":
         inputs = images if images is not None else distiller.decode_latents(latents)
-        return inputs, classes, None, None
+        return inputs, classes, None
     if args.gan_domain == "latent_grid":
         inputs, timesteps = diffusion_gan_noise(args, latents)
-        return inputs, classes, None, timesteps
-    if args.gan_domain == "latent_token":
-        tokens, labels, positions = token_gan_inputs(latents, classes, position_indices)
-        inputs, timesteps = diffusion_gan_noise(args, tokens)
-        return inputs, labels, positions, timesteps
+        return inputs, classes, timesteps
     raise ValueError(f"Unknown GAN domain: {args.gan_domain}")
 
 
@@ -446,10 +430,9 @@ def main(args):
 
     if args.resume and args.init_from:
         raise ValueError("--resume and --init-from are mutually exclusive.")
-    if args.diffusion_gan and args.gan_domain not in {"latent_grid", "latent_token"}:
+    if args.diffusion_gan and args.gan_domain != "latent_grid":
         raise ValueError(
-            "--diffusion-gan is only supported with --gan-domain latent_grid "
-            "or latent_token."
+            "--diffusion-gan is only supported with --gan-domain latent_grid."
         )
     teacher = load_teacher(args, device, logger)
     student_head = OneStepHead(teacher.head).to(device)
@@ -467,7 +450,11 @@ def main(args):
     if discriminator is not None:
         discriminator = discriminator.to(device, memory_format=torch.channels_last)
 
-    student_head = DDP(student_head, device_ids=[args.gpu])
+    student_head = DDP(
+        student_head,
+        device_ids=[args.gpu],
+        find_unused_parameters=args.student_sample_cfg_mode != "adapter",
+    )
     fake_score_head = DDP(fake_score_head, device_ids=[args.gpu])
     if discriminator is not None:
         discriminator = DDP(discriminator, device_ids=[args.gpu])
@@ -541,6 +528,12 @@ def main(args):
         "time_distribution=sigmoid(N(0, 1)); "
         f"time_conditioned_discriminator={args.diffusion_gan}"
     )
+    logger.info(
+        f"CFG controls: scale={args.cfg_scale}; schedule={args.cfg_schedule}; "
+        f"teacher_score_cfg={args.teacher_score_cfg}; "
+        f"fake_score_cfg={args.fake_score_cfg}; "
+        f"student_sample_cfg_mode={args.student_sample_cfg_mode}"
+    )
 
     distiller = SphereARDMD2Distiller(
         teacher=teacher,
@@ -549,7 +542,9 @@ def main(args):
         discriminator=discriminator,
         cfg_scale=args.cfg_scale,
         cfg_schedule=args.cfg_schedule,
-        cfg_mode=args.cfg_mode,
+        teacher_score_cfg=args.teacher_score_cfg,
+        fake_score_cfg=args.fake_score_cfg,
+        student_sample_cfg_mode=args.student_sample_cfg_mode,
         gan_loss_type=args.gan_loss,
     )
 
@@ -625,27 +620,26 @@ def main(args):
                     fake_classes = real_classes
 
                     with torch.amp.autocast("cuda", dtype=ptdtype):
-                        generated_latents, conds = distiller.generate_latents(
+                        (
+                            generated_latents,
+                            conds,
+                            cfg_values,
+                        ) = distiller.generate_latents(
                             fake_classes,
                             requires_grad=do_generator_update,
                             real_latents=real_latents,
                             teacher_score_cfg=do_generator_update,
                         )
-                        position_indices = sample_position_indices(
-                            generated_latents.shape[1],
-                            args.token_sample_size,
-                            generated_latents.device,
-                        )
-
                         if do_generator_update:
                             dm_loss, dm_logs = distiller.distribution_matching_loss(
-                                generated_latents, conds, position_indices
+                                generated_latents,
+                                conds,
+                                cfg_values=cfg_values,
                             )
                             if discriminator is not None and args.gan_weight > 0:
                                 (
                                     fake_inputs,
                                     fake_gan_classes,
-                                    fake_gan_pos,
                                     fake_gan_t,
                                 ) = gan_inputs(
                                     args,
@@ -653,13 +647,11 @@ def main(args):
                                     images=None,
                                     latents=generated_latents,
                                     classes=fake_classes,
-                                    position_indices=position_indices,
                                 )
                                 logits_fake_for_gen = discriminator_for_generator(
                                     discriminator,
                                     fake_inputs,
                                     fake_gan_classes,
-                                    fake_gan_pos,
                                     fake_gan_t,
                                 )
                                 gan_g_loss = generator_loss(
@@ -680,7 +672,7 @@ def main(args):
 
                     with torch.amp.autocast("cuda", dtype=ptdtype):
                         fake_score_loss = distiller.fake_score_loss(
-                            generated_latents.detach(), conds.detach(), position_indices
+                            generated_latents.detach(), conds.detach()
                         )
                     (fake_score_loss * accum_scale).backward()
 
@@ -689,7 +681,6 @@ def main(args):
                             (
                                 fake_inputs_for_disc,
                                 fake_disc_classes,
-                                fake_disc_pos,
                                 fake_disc_t,
                             ) = gan_inputs(
                                 args,
@@ -697,14 +688,12 @@ def main(args):
                                 images=None,
                                 latents=generated_latents.detach(),
                                 classes=fake_classes,
-                                position_indices=position_indices,
                             )
                             if torch.is_tensor(fake_inputs_for_disc):
                                 fake_inputs_for_disc = fake_inputs_for_disc.detach()
                             (
                                 real_inputs_for_disc,
                                 real_disc_classes,
-                                real_disc_pos,
                                 real_disc_t,
                             ) = gan_inputs(
                                 args,
@@ -712,21 +701,18 @@ def main(args):
                                 images=real_images,
                                 latents=real_latents,
                                 classes=real_classes,
-                                position_indices=position_indices,
                             )
                         with torch.amp.autocast("cuda", dtype=ptdtype):
                             logits_real = discriminator_forward(
                                 discriminator,
                                 real_inputs_for_disc,
                                 real_disc_classes,
-                                real_disc_pos,
                                 real_disc_t,
                             )
                             logits_fake = discriminator_forward(
                                 discriminator,
                                 fake_inputs_for_disc,
                                 fake_disc_classes,
-                                fake_disc_pos,
                                 fake_disc_t,
                             )
                             disc_loss = discriminator_loss(
@@ -918,32 +904,55 @@ if __name__ == "__main__":
     parser.add_argument("--dm-weight", type=float, default=1.0)
     parser.add_argument("--gan-weight", type=float, default=3e-3)
     parser.add_argument("--dfake-gen-update-ratio", type=int, default=5)
-    parser.add_argument(
-        "--token-sample-size",
-        type=int,
-        default=-1,
-        help="Number of raster positions used by DM/fake-score losses per step; <=0 uses all positions.",
-    )
     parser.add_argument("--cfg-scale", type=float, default=4.6)
     parser.add_argument(
-        "--cfg-schedule", type=str, default="linear", choices=["linear", "constant"]
+        "--cfg-schedule",
+        type=str,
+        default="linear",
+        choices=["linear", "constant", "random"],
     )
     parser.add_argument(
-        "--cfg-mode",
+        "--teacher-score-cfg",
+        dest="teacher_score_cfg",
+        action="store_true",
+        default=True,
+        help="Use cond/null CFG for the frozen teacher score in the DMD loss.",
+    )
+    parser.add_argument(
+        "--no-teacher-score-cfg",
+        dest="teacher_score_cfg",
+        action="store_false",
+        help="Use only the conditional frozen teacher score in the DMD loss.",
+    )
+    parser.add_argument(
+        "--fake-score-cfg",
+        dest="fake_score_cfg",
+        action="store_true",
+        default=True,
+        help="Use cond/null CFG for the trainable fake score head.",
+    )
+    parser.add_argument(
+        "--no-fake-score-cfg",
+        dest="fake_score_cfg",
+        action="store_false",
+        help="Use only the conditional trainable fake score head.",
+    )
+    parser.add_argument(
+        "--student-sample-cfg-mode",
         type=str,
-        default="symmetric",
-        choices=["symmetric", "teacher_only"],
+        default="x_space",
+        choices=["none", "x_space", "adapter"],
         help=(
-            "symmetric: CFG guides the student, fake score, and sampling "
-            "(pre-16ef65e, better FID). teacher_only: guides the teacher score "
-            "alone (DMD2-main semantics)."
+            "How the one-step student receives CFG at training and sampling: "
+            "none uses the conditional branch only; x_space combines cond/null "
+            "student predictions; adapter feeds cfg scale to the conditional student."
         ),
     )
     parser.add_argument(
         "--gan-domain",
         type=str,
         default="latent_grid",
-        choices=["image", "latent_grid", "latent_token", "none"],
+        choices=["image", "latent_grid", "none"],
     )
     parser.add_argument(
         "--disc-type",
@@ -962,7 +971,7 @@ if __name__ == "__main__":
         "--diffusion-gan",
         action="store_true",
         help=(
-            "Add SphereAR flow corruption to latent-grid/token GAN inputs and "
+            "Add SphereAR flow corruption to latent-grid GAN inputs and "
             "condition the discriminator on the sampled flow time."
         ),
     )

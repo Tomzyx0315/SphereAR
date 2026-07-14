@@ -30,11 +30,13 @@ The dataloader drops incomplete effective batches at the end of an epoch.
 The default distillation baseline is:
 
 ```bash
---token-sample-size 256
 --cfg-scale 4.6
 --cfg-schedule linear
---cfg-mode symmetric
+--teacher-score-cfg
+--fake-score-cfg
+--student-sample-cfg-mode x_space
 --gan-domain latent_grid
+--diffusion-gan
 --disc-type resnet
 --gan-loss non-saturating
 --dfake-gen-update-ratio 5
@@ -42,8 +44,8 @@ The default distillation baseline is:
 --gan-weight 3e-3
 ```
 
-The README command uses all 256 raster positions for 256x256, `patch_size=16`.
-`-1` is equivalent to all raster positions.
+Distribution matching, fake-score training, and latent-grid GAN use all raster
+positions.
 
 ## Training Ablations
 
@@ -112,65 +114,67 @@ Flags:
 --cfg-scale 4.6
 --cfg-schedule linear
 --cfg-schedule constant
---cfg-mode symmetric
---cfg-mode teacher_only
+--cfg-schedule random
+--teacher-score-cfg
+--no-teacher-score-cfg
+--fake-score-cfg
+--no-fake-score-cfg
+--student-sample-cfg-mode none
+--student-sample-cfg-mode x_space
+--student-sample-cfg-mode adapter
 ```
 
-`--cfg-scale`/`--cfg-schedule` set the guidance strength; `--cfg-mode` chooses
-where it is applied inside the DMD loss and at sampling:
+`--cfg-scale`/`--cfg-schedule` set the guidance strength. `random` treats
+`--cfg-scale` as an upper bound and samples per-token CFG strengths from
+`[1, cfg_scale]` during training. CFG placement is controlled by three
+independent switches:
 
-- `symmetric` (default): guides the frozen teacher score, the one-step student
-  prediction, the fake score head and its training loss, and student sampling.
-- `teacher_only`: guides the frozen teacher diffusion head alone; the student
-  and fake score run unguided, matching DMD2-main placement semantics.
+- `--teacher-score-cfg`: the frozen teacher score uses cond/null CFG inside the
+  DMD loss.
+- `--fake-score-cfg`: the trainable fake score head uses cond/null CFG in the
+  DMD loss, and its fake-score training loss also trains the null branch.
+- `--student-sample-cfg-mode none`: the one-step student uses only the
+  conditional branch.
+- `--student-sample-cfg-mode x_space`: the one-step student predicts cond/null
+  tokens and combines them as `uncond + cfg * (cond - uncond)`.
+- `--student-sample-cfg-mode adapter`: the one-step student uses only the
+  conditional AR condition, but receives the scheduled CFG scale through a
+  zero-initialized adapter.
 
-When `--cfg-scale 1.0`, the two modes are identical because there is no guidance
-to place.
+Previous mode names map to:
+
+```text
+symmetric    = --teacher-score-cfg --fake-score-cfg --student-sample-cfg-mode x_space
+student_cfg  = --teacher-score-cfg --no-fake-score-cfg --student-sample-cfg-mode x_space
+teacher_only = --teacher-score-cfg --no-fake-score-cfg --student-sample-cfg-mode none
+```
+
+When `--cfg-scale 1.0`, all CFG placement choices collapse to unguided behavior
+except that the adapter still receives a scalar value of 1.
 
 Suggested comparisons:
 
 ```bash
 # Main baseline
---cfg-scale 4.6 --cfg-schedule linear --cfg-mode symmetric
+--cfg-scale 4.6 --cfg-schedule linear --teacher-score-cfg --fake-score-cfg --student-sample-cfg-mode x_space
 
 # DMD2-main placement ablation
---cfg-scale 4.6 --cfg-schedule linear --cfg-mode teacher_only
+--cfg-scale 4.6 --cfg-schedule linear --teacher-score-cfg --no-fake-score-cfg --student-sample-cfg-mode none
+
+# X-space student CFG with conditional fake score
+--cfg-scale 4.6 --cfg-schedule linear --teacher-score-cfg --no-fake-score-cfg --student-sample-cfg-mode x_space
+
+# Adapter student CFG with conditional fake score
+--cfg-scale 4.6 --cfg-schedule linear --teacher-score-cfg --no-fake-score-cfg --student-sample-cfg-mode adapter
 
 # Unguided diagnostic
---cfg-scale 1.0
+--cfg-scale 1.0 --no-teacher-score-cfg --no-fake-score-cfg --student-sample-cfg-mode none
 
 # Constant-schedule ablation
---cfg-scale 4.6 --cfg-schedule constant --cfg-mode symmetric
-```
+--cfg-scale 4.6 --cfg-schedule constant --teacher-score-cfg --fake-score-cfg --student-sample-cfg-mode x_space
 
-### Raster Position Sampling
-
-Flags:
-
-```bash
---token-sample-size -1
---token-sample-size 64
---token-sample-size 128
---token-sample-size 256
-```
-
-Behavior:
-
-- `<= 0` or `>= seq_len`: use all raster positions.
-- Positive values below `seq_len`: randomly sample that many positions per step.
-- The sampled positions affect distribution matching and fake-score losses.
-- For `--gan-domain latent_token`, the sampled positions also define the real
-  and fake tokens seen by the token discriminator.
-- For `--gan-domain image` and `--gan-domain latent_grid`, the GAN branch uses
-  the full generated latent grid.
-
-Suggested comparisons for 256x256, `patch_size=16`, `seq_len=256`:
-
-```bash
---token-sample-size 32
---token-sample-size 64
---token-sample-size 128
---token-sample-size -1
+# Random per-token training CFG
+--cfg-scale 4.6 --cfg-schedule random --teacher-score-cfg --fake-score-cfg --student-sample-cfg-mode x_space
 ```
 
 ### Loss Weights
@@ -221,7 +225,6 @@ Flags:
 ```bash
 --gan-domain image
 --gan-domain latent_grid
---gan-domain latent_token
 --gan-domain none
 --disc-type resnet
 --disc-type patchgan
@@ -238,8 +241,6 @@ GAN domains:
   real images.
 - `latent_grid` (default): fake full latent grids are discriminated against
   VAE-encoded real latent grids.
-- `latent_token`: sampled fake latent tokens are discriminated against sampled
-  VAE-encoded real tokens with class and raster-position conditioning.
 - `none`: disables GAN loss and discriminator updates.
 
 Discriminator choices for the non-default `--gan-domain image`:
@@ -249,11 +250,10 @@ Discriminator choices for the non-default `--gan-domain image`:
 - `stylegan`: StyleGAN-like discriminator from the original SphereAR GAN
   utilities.
 
-`latent_grid` and `latent_token` use their own projection discriminators and
-ignore `--disc-type`.
+`latent_grid` uses its own projection discriminator and ignores `--disc-type`.
 
-`--diffusion-gan` is only supported for `latent_grid` and `latent_token`. It
-adds SphereAR flow corruption before discriminator evaluation:
+`--diffusion-gan` is only supported for `latent_grid`. It adds SphereAR flow
+corruption before discriminator evaluation:
 `noisy = t * latent + (1 - t) * noise`, with continuous flow time
 `t = sigmoid(N(0, 1))`. The latent projection discriminator is conditioned on
 the sampled `t`, mirroring DMD2-main's timestep-conditioned diffusion-GAN
@@ -263,10 +263,8 @@ Suggested comparisons:
 
 ```bash
 # Default baseline
---gan-domain latent_grid --gan-loss non-saturating
 --gan-domain latent_grid --diffusion-gan --gan-loss non-saturating
---gan-domain latent_token --token-sample-size 64 --gan-loss non-saturating
---gan-domain latent_token --token-sample-size 64 --diffusion-gan --gan-loss non-saturating
+--gan-domain latent_grid --gan-loss non-saturating
 --gan-domain image --disc-type resnet --gan-loss non-saturating
 --gan-domain none --gan-weight 0
 --disc-type resnet --gan-loss non-saturating
@@ -425,18 +423,19 @@ Logging behavior:
 Flags:
 
 ```bash
---cfg-mode symmetric
+--student-sample-cfg-mode none
+--student-sample-cfg-mode x_space
+--student-sample-cfg-mode adapter
 --cfg-scale 4.6
 --cfg-schedule linear
 ```
 
-`distill_dmd2/sample_ddp.py` resolves the CFG regime from the checkpoint's
-training args by default, so the student is sampled the same way it was trained;
-the flags above override that per run. Under `--cfg-mode symmetric`, the
-autoregressive student applies sample-space CFG with conditional and null
-classes fed through the AR trunk and guidance combined on the student
-prediction. Under `--cfg-mode teacher_only`, or whenever `--cfg-scale 1.0`,
-sampling uses the conditional class path only.
+`distill_dmd2/sample_ddp.py` resolves `student_sample_cfg_mode`, `cfg_scale`,
+and `cfg_schedule` from the checkpoint's training args by default. The flags
+above override those values per run. `x_space` samples with cond/null AR classes
+and combines student predictions in latent space. `adapter` samples with the
+conditional AR path and feeds the scheduled CFG scale into the student adapter.
+`none`, or any mode with `--cfg-scale 1.0`, samples the conditional path only.
 
 ### Sampling Throughput
 
@@ -495,12 +494,14 @@ checkpoint provides the one-step student head.
 Start from:
 
 ```bash
---token-sample-size 256
 --cfg-scale 4.6
 --cfg-schedule linear
---cfg-mode symmetric
+--teacher-score-cfg
+--fake-score-cfg
+--student-sample-cfg-mode x_space
 --disc-type resnet
 --gan-domain latent_grid
+--diffusion-gan
 --gan-weight 3e-3
 --dfake-gen-update-ratio 5
 ```
@@ -508,24 +509,19 @@ Start from:
 Then sweep one axis at a time:
 
 ```bash
-# Token positions
---token-sample-size 32
---token-sample-size 64
---token-sample-size 128
---token-sample-size -1
-
 # CFG
---cfg-scale 1.0
---cfg-scale 4.6 --cfg-schedule linear --cfg-mode symmetric
---cfg-scale 4.6 --cfg-schedule linear --cfg-mode teacher_only
---cfg-scale 4.6 --cfg-schedule constant --cfg-mode symmetric
+--cfg-scale 1.0 --no-teacher-score-cfg --no-fake-score-cfg --student-sample-cfg-mode none
+--cfg-scale 4.6 --cfg-schedule linear --teacher-score-cfg --fake-score-cfg --student-sample-cfg-mode x_space
+--cfg-scale 4.6 --cfg-schedule linear --teacher-score-cfg --no-fake-score-cfg --student-sample-cfg-mode x_space
+--cfg-scale 4.6 --cfg-schedule linear --teacher-score-cfg --no-fake-score-cfg --student-sample-cfg-mode adapter
+--cfg-scale 4.6 --cfg-schedule linear --teacher-score-cfg --no-fake-score-cfg --student-sample-cfg-mode none
+--cfg-scale 4.6 --cfg-schedule constant --teacher-score-cfg --fake-score-cfg --student-sample-cfg-mode x_space
+--cfg-scale 4.6 --cfg-schedule random --teacher-score-cfg --fake-score-cfg --student-sample-cfg-mode x_space
 
 # GAN strength
 --gan-domain image --gan-weight 3e-3
 --gan-domain latent_grid --gan-weight 3e-3
 --gan-domain latent_grid --diffusion-gan --gan-weight 3e-3
---gan-domain latent_token --token-sample-size 64 --gan-weight 3e-3
---gan-domain latent_token --token-sample-size 64 --diffusion-gan --gan-weight 3e-3
 --gan-weight 1e-3
 --gan-weight 3e-3
 --gan-weight 1e-2
