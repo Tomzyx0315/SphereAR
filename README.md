@@ -4,17 +4,11 @@ This repository adds a DMD2-style one-step distillation pipeline for the SphereA
 
 ## Algorithm
 
-The distillation pipeline trains a one-step student head on top of a frozen SphereAR teacher. The teacher provides the VAE, autoregressive trunk, class conditioning path, and pretrained diffusion head. The default prefix mode is teacher forcing: the teacher first samples a clean latent token sequence with its multi-step diffusion head, then the frozen AR trunk builds per-token conditions from the teacher clean prefix. The student maps one noise vector plus the current AR condition to one hyperspherical latent token.
+The distillation pipeline trains a one-step student head on top of a frozen SphereAR teacher. The teacher provides the VAE, autoregressive trunk, class conditioning path, and pretrained diffusion head. Training uses real prefixes: the VAE encodes the current real batch, then the frozen AR trunk builds per-token conditions from those real latent prefixes. The student maps one noise vector plus the current AR condition to one hyperspherical latent token.
 
 The student head is initialized from the teacher diffusion head. For each generated latent token, the one-step prediction is normalized with the same VAE latent normalization used by SphereAR sampling. The generated latent grid is decoded by the frozen VAE for the GAN generator loss.
 
-The training code also supports `real` prefixes, which use VAE latents from the current real batch. `real` and `teacher_cache` prefixes can optionally add token-wise prefix noise before AR conditioning. Sampling uses the autoregressive student path.
-
-`teacher_cache` prefixes use offline-cached teacher clean latent grids. The AR
-conditions are still built online from those cached clean prefixes, but the
-expensive teacher multi-step sampling is removed from the training loop.
-
-Self-forcing is available as a second-stage training mode with `--self-forcing`. In this mode, the student rolls out latent tokens autoregressively and the AR prefix for position `i` is built from previously generated student tokens. The one-step head and AR backbone are optimized together; the VAE and teacher diffusion head stay frozen. Self-forcing detaches previous generated tokens and previous KV cache entries by default; use `--no-self-forcing-detach-cache` for the full-history-gradient ablation. Self-forcing checkpoints store the updated AR backbone, and sampling loads it automatically.
+Sampling uses the autoregressive student path.
 
 The generator objective is the weighted sum of:
 
@@ -23,17 +17,20 @@ The generator objective is the weighted sum of:
 
 The fake score head is also initialized from the teacher diffusion head and is trained online on generated latents. The discriminator is trained on real ImageNet images with their dataset labels and decoded student samples with their sampled class labels. The same generated batch is reused for the student update, fake score update, and discriminator fake branch.
 
-Classifier-free guidance has two controls. `--teacher-sample-cfg-scale` controls the teacher samples used as clean prefixes in `teacher_forcing` mode and teacher-cache generation. `--cfg-scale` controls conditional/null score combination in the DMD loss and the student token prediction before latent normalization. The baseline cache uses guided teacher prefixes with `--teacher-sample-cfg-scale 4.6` and keeps distillation CFG at `--cfg-scale 1.0`.
+`--cfg-scale` controls conditional/null score combination in the DMD loss and the student token prediction before latent normalization.
 
 `--token-sample-size` subsamples raster positions for the distribution matching and fake score losses. It also controls the sampled positions for `--gan-domain latent_token`; image and latent-grid GANs still use the full generated grid.
+
+Real-prefix student generation and distribution-matching score evaluation batch
+independent raster positions into large token batches. Use
+`--head-token-batch-size` to cap each student/score-head forward when reducing
+peak activation memory; values `<= 0` disable chunking.
 
 Implemented entry points:
 
 - `distill_dmd2/train.py`: DDP training with `torchrun`
-- `distill_dmd2/cache_teacher_prefixes.py`: DDP teacher-prefix latent cache generation
 - `distill_dmd2/sample_ddp.py`: DDP sampling with `torchrun`
-- `distill_dmd2/distiller.py`: teacher-forced prefixes, cached teacher prefixes, real prefixes, CFG, distribution matching, fake score training
-- `distill_dmd2/ar_utils.py`: AR backbone trainability, checkpoint, and DDP gradient helpers
+- `distill_dmd2/distiller.py`: real prefixes, CFG, distribution matching, fake score training
 - `distill_dmd2/heads.py`: one-step student head and fake score head
 - `distill_dmd2/gan.py`: projection ResNet discriminator, discriminator builders, and adversarial losses
 
@@ -102,33 +99,6 @@ Use the matching model name when launching distillation:
 export MODEL=SphereAR-B
 ```
 
-## Teacher Prefix Cache
-
-Generate a teacher prefix cache before training with `--prefix-mode teacher_cache`:
-
-```bash
-export TEACHER_CKPT=/path/to/SphereAR_B.pt
-export DATA_PATH=/path/to/ILSVRC2012_img_train.tar
-export TEACHER_CACHE=/path/to/cache/spherear_b_teacher_cfg4.6_steps100_n1281167
-export MODEL=SphereAR-B
-
-torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
-  distill_dmd2/cache_teacher_prefixes.py \
-  --teacher-ckpt $TEACHER_CKPT \
-  --cache-dir $TEACHER_CACHE \
-  --data-path $DATA_PATH \
-  --model $MODEL \
-  --image-size 256 \
-  --patch-size 16 \
-  --latent-dim 16
-```
-
-For 256x256, `patch_size=16`, and `latent_dim=16`, each float16 prefix latent
-grid is `256 * 16 * 2 = 8192` bytes. Caching 1,281,167 ImageNet-scale prefixes
-therefore takes about 9.8 GiB for latent arrays, plus labels and shard metadata;
-budget roughly 10-11 GiB. The cache generator stores float16 latents by default.
-Cache generation defaults to `--batch-size 256` per GPU.
-
 ## Training
 
 Single-node 8-GPU A100 baseline example:
@@ -136,7 +106,6 @@ Single-node 8-GPU A100 baseline example:
 ```bash
 export DATA_PATH=/path/to/ILSVRC2012_img_train.tar
 export TEACHER_CKPT=/path/to/SphereAR_B.pt
-export TEACHER_CACHE=/path/to/cache/spherear_b_teacher_cfg4.6_steps100_n1281167
 export RESULT_DIR=/path/to/runs/spherear_b_dmd2
 export MODEL=SphereAR-B
 
@@ -157,9 +126,8 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --dm-weight 1.0 \
   --gan-weight 3e-3 \
   --dfake-gen-update-ratio 5 \
-  --prefix-mode teacher_cache \
-  --teacher-cache-dir $TEACHER_CACHE \
   --token-sample-size 256 \
+  --head-token-batch-size 16384 \
   --cfg-scale 1.0 \
   --cfg-schedule linear \
   --gan-domain image \
@@ -180,7 +148,6 @@ Multi-node example:
 ```bash
 export DATA_PATH=/path/to/ILSVRC2012_img_train.tar
 export TEACHER_CKPT=/path/to/SphereAR_B.pt
-export TEACHER_CACHE=/path/to/cache/spherear_b_teacher_cfg4.6_steps100_n1281167
 export RESULT_DIR=/path/to/runs/spherear_b_dmd2
 export MODEL=SphereAR-B
 export WORKER_NUM=2
@@ -209,9 +176,8 @@ torchrun --nproc_per_node=8 \
   --dm-weight 1.0 \
   --gan-weight 3e-3 \
   --dfake-gen-update-ratio 5 \
-  --prefix-mode teacher_cache \
-  --teacher-cache-dir $TEACHER_CACHE \
   --token-sample-size 256 \
+  --head-token-batch-size 16384 \
   --cfg-scale 1.0 \
   --cfg-schedule linear \
   --gan-domain image \
@@ -259,9 +225,8 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --dm-weight 1.0 \
   --gan-weight 3e-3 \
   --dfake-gen-update-ratio 5 \
-  --prefix-mode teacher_cache \
-  --teacher-cache-dir $TEACHER_CACHE \
   --token-sample-size 256 \
+  --head-token-batch-size 16384 \
   --cfg-scale 1.0 \
   --cfg-schedule linear \
   --gan-domain image \
@@ -278,75 +243,6 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
 ```
 
 Use `--init-from /path/to/last.pt` to initialize model weights from another distillation run while starting a fresh run from step 0.
-
-Self-forcing second-stage example:
-
-```bash
-export DATA_PATH=/path/to/ILSVRC2012_img_train.tar
-export TEACHER_CKPT=/path/to/SphereAR_B.pt
-export STAGE1_CKPT=/path/to/runs/spherear_b_dmd2/last.pt
-export RESULT_DIR=/path/to/runs/spherear_b_dmd2_self_forcing
-export MODEL=SphereAR-B
-
-torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
-  distill_dmd2/train.py \
-  --teacher-ckpt $TEACHER_CKPT \
-  --data-path $DATA_PATH \
-  --results-dir $RESULT_DIR \
-  --init-from $STAGE1_CKPT \
-  --model $MODEL \
-  --image-size 256 \
-  --patch-size 16 \
-  --latent-dim 16 \
-  --global-batch-size 512 \
-  --grad-accum-steps 4 \
-  --student-lr 5e-7 \
-  --fake-score-lr 1e-6 \
-  --disc-lr 1e-6 \
-  --dm-weight 1.0 \
-  --gan-weight 3e-3 \
-  --dfake-gen-update-ratio 5 \
-  --prefix-mode teacher_forcing \
-  --self-forcing \
-  --token-sample-size 256 \
-  --cfg-scale 1.0 \
-  --gan-domain image \
-  --disc-type resnet \
-  --disc-dim 64 \
-  --gan-loss hinge \
-  --log-every 50 \
-  --ckpt-every 1000 \
-  --preview-every 1000 \
-  --preview-num 16 \
-  --preview-batch-size 8 \
-  --tensorboard \
-  --mixed-precision bf16
-```
-
-Useful training options:
-
-```bash
---max-steps 200000
---grad-accum-steps 1
---ckpt-every 1000
---log-every 50
---preview-every 1000 --preview-num 16
---init-from /path/to/stage1/last.pt
---disc-dim 64
---prefix-mode real
---prefix-noise-schedule linear --prefix-noise-prob-start 0.0 --prefix-noise-prob 0.25 --prefix-noise-t-min 0.8 --prefix-noise-t-max 1.0
---self-forcing
---no-self-forcing-detach-cache
---gan-domain image
---gan-domain latent_grid
---gan-domain latent_token
---gan-domain none
---token-sample-size 64
---token-sample-size -1
---teacher-sample-cfg-scale 1.0
---cfg-scale 1.0
---cfg-scale 4.5
-```
 
 ## Sampling
 

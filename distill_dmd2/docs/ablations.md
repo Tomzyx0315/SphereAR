@@ -30,8 +30,6 @@ The dataloader drops incomplete effective batches at the end of an epoch.
 The default distillation baseline is:
 
 ```bash
---prefix-mode teacher_cache
---teacher-cache-dir /path/to/teacher_cache
 --token-sample-size 256
 --cfg-scale 1.0
 --cfg-schedule linear
@@ -92,147 +90,7 @@ Use the model flag that matches the teacher checkpoint.
 
 ### Prefix Construction
 
-Flags:
-
-```bash
---prefix-mode teacher_forcing
---prefix-mode real
---prefix-mode teacher_cache
---teacher-cache-dir /path/to/teacher_cache
---teacher-cache-num-workers 4
---prefix-noise-prob 0.0
---prefix-noise-prob-start 0.0
---prefix-noise-schedule constant
---prefix-noise-schedule linear
---prefix-noise-t-min 0.8
---prefix-noise-t-max 1.0
---self-forcing
---self-forcing-detach-cache
---no-self-forcing-detach-cache
-```
-
-Modes:
-
-- `teacher_forcing`: teacher samples a clean latent sequence first; the frozen
-  AR trunk builds conditions from teacher clean prefixes.
-- `teacher_cache`: loads offline-cached teacher clean latent sequences; the
-  frozen AR trunk builds conditions from cached teacher clean prefixes.
-- `real`: VAE encodes the current real image batch; the frozen AR trunk builds
-  conditions from real-image latent prefixes.
-- `--prefix-noise-prob`: end/max per-token probability of corrupting clean
-  `real` or `teacher_cache` prefixes before AR conditioning. With
-  `--prefix-noise-schedule constant`, all raster positions use this probability.
-  With `--prefix-noise-schedule linear`, the probability grows from
-  `--prefix-noise-prob-start` at the first token to `--prefix-noise-prob` at the
-  last token. Selected tokens use
-  `t * clean + (1 - t) * noise`, with `t` sampled uniformly from
-  `[--prefix-noise-t-min, --prefix-noise-t-max]`.
-- `--self-forcing`: second-stage mode used with `--prefix-mode teacher_forcing`.
-  The student rolls out tokens autoregressively, position `i` is conditioned on
-  generated tokens `< i`, and the AR backbone is trained together with the
-  one-step head. The VAE and teacher diffusion head remain frozen.
-- `--self-forcing` detaches previous generated tokens and previous KV cache
-  entries by default. The generated prefix values are still student samples,
-  but gradients are truncated across AR history.
-- `--no-self-forcing-detach-cache`: used with `--self-forcing` to allow
-  gradients through previous generated tokens and previous KV cache entries.
-
-Suggested comparisons:
-
-```bash
-# Main baseline
---prefix-mode teacher_forcing
-
-# Clean real-prefix diagnostic
---prefix-mode real
-
-# Noisy real-prefix diagnostic
---prefix-mode real --prefix-noise-prob 0.25 --prefix-noise-t-min 0.8
-
-# Linear noisy real-prefix diagnostic
---prefix-mode real --prefix-noise-schedule linear --prefix-noise-prob-start 0.0 --prefix-noise-prob 0.25 --prefix-noise-t-min 0.8
-
-# Offline teacher-prefix cache
---prefix-mode teacher_cache --teacher-cache-dir /path/to/teacher_cache
-
-# On-policy prefix second stage
---prefix-mode teacher_forcing --self-forcing
-
-# Full-history-gradient on-policy prefix second stage
---prefix-mode teacher_forcing --self-forcing --no-self-forcing-detach-cache
-```
-
-### Teacher Prefix Sampling
-
-Flags:
-
-```bash
---teacher-sample-steps 100
---teacher-sample-cfg-scale 1.0
---teacher-sample-cfg-schedule linear
---teacher-sample-cfg-schedule constant
-```
-
-These affect the teacher clean tokens used as prefixes in `teacher_forcing`
-mode and teacher cache generation. They are ignored by `--self-forcing`, because
-self-forcing prefixes come from the student autoregressive rollout.
-
-Suggested comparisons:
-
-```bash
-# Unguided teacher prefixes
---teacher-sample-cfg-scale 1.0
-
-# Guided teacher prefixes
---teacher-sample-cfg-scale 4.6
-
-# Cheaper teacher sampling
---teacher-sample-steps 25
---teacher-sample-steps 50
---teacher-sample-steps 100
-```
-
-### Teacher Prefix Cache
-
-Entry point:
-
-```bash
-distill_dmd2/cache_teacher_prefixes.py
-```
-
-Recommended full-dataset cache-generation flags:
-
-```bash
---cache-dir /path/to/teacher_cache
---data-path /path/to/ILSVRC2012_img_train.tar
-```
-
-Cache-generation throughput flag:
-
-```bash
---batch-size 256
-```
-
-Training flags:
-
-```bash
---prefix-mode teacher_cache
---teacher-cache-dir /path/to/teacher_cache
---teacher-cache-num-workers 4
-```
-
-Behavior:
-
-- The cache stores teacher clean latent grids and labels.
-- The cache uses ImageNet labels from `--data-path` and writes one teacher
-  prefix per training example.
-- Cache generation defaults to 100 teacher sampling steps, teacher CFG 4.6,
-  bf16 autocast, and float16 storage.
-- On A100 80G, `--batch-size 256` is the recommended starting point.
-- Training still builds AR conditions online from the cached clean prefixes.
-- For 256x256, `patch_size=16`, and `latent_dim=16`, one float16 cached prefix
-  is 8192 bytes. A 1,281,167-sample ImageNet-scale cache is about 9.8 GiB for
-  latents and roughly 10-11 GiB including labels and metadata.
+Training always uses real prefixes. The VAE encodes the current real image batch, and the frozen AR trunk builds conditions from real-image latent prefixes.
 
 ### Distillation CFG
 
@@ -269,6 +127,7 @@ Flags:
 --token-sample-size -1
 --token-sample-size 64
 --token-sample-size 128
+--head-token-batch-size 16384
 ```
 
 Behavior:
@@ -280,6 +139,10 @@ Behavior:
   and fake tokens seen by the token discriminator.
 - For `--gan-domain image` and `--gan-domain latent_grid`, the GAN branch uses
   the full generated latent grid.
+- Real-prefix student generation and DM/fake-score head evaluation flatten
+  independent raster positions into token batches. `--head-token-batch-size`
+  caps the number of flattened tokens per head forward to control peak
+  activation memory; `<= 0` disables chunking.
 
 Suggested comparisons for 256x256, `patch_size=16`, `seq_len=256`:
 
@@ -399,9 +262,6 @@ Suggested comparisons:
 --student-lr 2e-6 --fake-score-lr 2e-6 --disc-lr 2e-6
 --student-lr 5e-6 --fake-score-lr 5e-6 --disc-lr 2e-6
 
-# Self-forcing fine-tuning from a stage-1 checkpoint
---student-lr 5e-7 --fake-score-lr 1e-6 --disc-lr 1e-6
-
 --max-grad-norm 1.0
 --max-grad-norm 10.0
 ```
@@ -481,8 +341,7 @@ Save behavior:
 - If `--keep-freq > 0`, completed epochs divisible by `keep_freq` also write
   `$results_dir/epoch_{epoch}.pt`.
 - Checkpoints contain the student head, fake score head, optional discriminator,
-  all optimizer states, `epoch`, `step`, `self_forcing`, and CLI args.
-- Self-forcing checkpoints also contain the updated AR backbone.
+  all optimizer states, `epoch`, `step`, and CLI args.
 - `step` is an optimizer step after gradient accumulation, not a microbatch.
 
 Preview behavior:
@@ -511,12 +370,8 @@ Resume and initialization behavior:
 
 - `--resume /path/to/last.pt` fully resumes the same training stage.
 - Full resume restores model weights, optimizer states, `epoch`, and `step`.
-- `--resume` requires the checkpoint stage to match the current CLI stage:
-  teacher-forcing resumes teacher-forcing, and self-forcing resumes self-forcing.
 - `--init-from /path/to/last.pt` loads distillation model weights only and starts
   a fresh run from epoch 0 and step 0.
-- Use `--init-from` when starting self-forcing from a teacher-forcing stage-1
-  checkpoint.
 - `--resume` and `--init-from` are mutually exclusive.
 - When resuming inside an epoch, the dataloader skips the already consumed
   microbatches implied by `step`, `epoch`, and `grad_accum_steps`.
@@ -603,22 +458,13 @@ Flags:
 ```
 
 The teacher checkpoint provides the frozen AR trunk and VAE. The distilled
-checkpoint provides the one-step student head. Self-forcing checkpoints also
-provide an `ar_backbone` state dict, and `distill_dmd2/sample_ddp.py` loads it
-automatically.
-
-When a self-forcing run is initialized from a teacher-forcing distillation
-checkpoint without `ar_backbone`, the AR backbone remains the one loaded from
-`--teacher-ckpt`; the one-step head, fake score head, and discriminator are
-loaded from the distillation checkpoint.
+checkpoint provides the one-step student head.
 
 ## Recommended Minimal Sweep
 
 Start from:
 
 ```bash
---prefix-mode teacher_cache
---teacher-cache-dir /path/to/teacher_cache
 --token-sample-size 256
 --cfg-scale 1.0
 --disc-type resnet
@@ -629,13 +475,6 @@ Start from:
 Then sweep one axis at a time:
 
 ```bash
-# Prefix mode
---prefix-mode teacher_forcing
---prefix-mode real
---prefix-mode teacher_cache --teacher-cache-dir /path/to/teacher_cache
---prefix-mode teacher_forcing --self-forcing
---prefix-mode teacher_forcing --self-forcing --no-self-forcing-detach-cache
-
 # Token positions
 --token-sample-size 32
 --token-sample-size 64
@@ -646,13 +485,6 @@ Then sweep one axis at a time:
 --teacher-sample-steps 25
 --teacher-sample-steps 50
 --teacher-sample-steps 100
-
-# Clean-prefix noise
---prefix-mode real --prefix-noise-prob 0.1 --prefix-noise-t-min 0.9
---prefix-mode real --prefix-noise-prob 0.25 --prefix-noise-t-min 0.8
---prefix-mode real --prefix-noise-prob 0.5 --prefix-noise-t-min 0.8
---prefix-mode real --prefix-noise-schedule linear --prefix-noise-prob-start 0.0 --prefix-noise-prob 0.25 --prefix-noise-t-min 0.8
---prefix-mode real --prefix-noise-schedule linear --prefix-noise-prob-start 0.05 --prefix-noise-prob 0.5 --prefix-noise-t-min 0.8
 
 # CFG
 --teacher-sample-cfg-scale 1.0 --cfg-scale 1.0
