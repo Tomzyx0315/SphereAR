@@ -4,11 +4,11 @@ This repository adds a DMD2-style one-step distillation pipeline for the SphereA
 
 ## Algorithm
 
-The distillation pipeline trains a one-step student head on top of a frozen SphereAR teacher. The teacher provides the VAE, autoregressive trunk, class conditioning path, and pretrained diffusion head. Training uses real prefixes: the VAE encodes the current real batch, then the frozen AR trunk builds per-token conditions from those real latent prefixes. The student maps one noise vector plus the current AR condition to one hyperspherical latent token.
+The distillation pipeline trains one shared one-step student head for two separate target distributions: the class-conditional branch and the null-class branch. The frozen SphereAR teacher provides the VAE, autoregressive trunk, class conditioning path, and pretrained diffusion head. Training uses real prefixes: the VAE encodes the current real batch, then the frozen AR trunk builds conditional and null conditions from the same real latent prefixes.
 
-The student head is initialized from the teacher diffusion head. For each generated latent token, the one-step prediction is normalized with the same VAE latent normalization used by SphereAR sampling. The generated latent grid is decoded by the frozen VAE for the GAN generator loss.
+The student head is initialized from the teacher diffusion head. Both branches share the same input noise, but each branch is generated and hyperspherically normalized separately. Distribution matching and fake-score training are also performed separately for the matching teacher/student condition. The conditional grid alone is decoded for the existing class-conditional GAN loss.
 
-Sampling uses the autoregressive student path.
+Sampling uses the autoregressive student path. At each position, the separately distilled conditional and null endpoints are generated from shared noise, combined with CFG, normalized again, and fed back as one shared guided prefix to both AR branches.
 
 The generator objective is the weighted sum of:
 
@@ -17,7 +17,7 @@ The generator objective is the weighted sum of:
 
 The fake score head is also initialized from the teacher diffusion head and is trained online on generated latents. The discriminator is trained on real ImageNet images with their dataset labels and decoded student samples with their sampled class labels. The same generated batch is reused for the student update, fake score update, and discriminator fake branch.
 
-`--cfg-scale` controls conditional/null score combination in the DMD loss and the student token prediction before latent normalization.
+`--cfg-scale` and `--cfg-schedule` are sampling/preview settings only. They do not alter the training objective: training always distills the conditional and null branches separately without CFG combination.
 
 `--token-sample-size` subsamples raster positions for the distribution matching and fake score losses. It also controls the sampled positions for `--gan-domain latent_token`; image and latent-grid GANs still use the full generated grid.
 
@@ -128,7 +128,7 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --dfake-gen-update-ratio 5 \
   --token-sample-size 256 \
   --head-token-batch-size 16384 \
-  --cfg-scale 1.0 \
+  --cfg-scale 4.5 \
   --cfg-schedule linear \
   --gan-domain image \
   --disc-type resnet \
@@ -178,7 +178,7 @@ torchrun --nproc_per_node=8 \
   --dfake-gen-update-ratio 5 \
   --token-sample-size 256 \
   --head-token-batch-size 16384 \
-  --cfg-scale 1.0 \
+  --cfg-scale 4.5 \
   --cfg-schedule linear \
   --gan-domain image \
   --disc-type resnet \
@@ -227,7 +227,7 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --dfake-gen-update-ratio 5 \
   --token-sample-size 256 \
   --head-token-batch-size 16384 \
-  --cfg-scale 1.0 \
+  --cfg-scale 4.5 \
   --cfg-schedule linear \
   --gan-domain image \
   --disc-type resnet \
@@ -253,7 +253,7 @@ export TEACHER_CKPT=/path/to/SphereAR_B.pt
 export DISTILL_CKPT=/path/to/runs/spherear_b_dmd2/last.pt
 export SAMPLE_DIR=/path/to/samples
 export MODEL=SphereAR-B
-export RUN_NAME=spherear_b_dmd2_last_cfg1.0_seed99_n50000
+export RUN_NAME=spherear_b_dmd2_cond_uncond_last_cfg4.5_seed99_n50000
 
 torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   distill_dmd2/sample_ddp.py \
@@ -267,7 +267,7 @@ torchrun --nnodes=1 --nproc_per_node=8 --node_rank=0 \
   --latent-dim 16 \
   --per-proc-batch-size 32 \
   --num-fid-samples 50000 \
-  --cfg-scale 1.0 \
+  --cfg-scale 4.5 \
   --cfg-schedule linear \
   --mixed-precision bf16 \
   --to-npz

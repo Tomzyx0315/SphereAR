@@ -18,7 +18,7 @@ from tqdm import tqdm
 
 from SphereAR.model import create_model, get_model_args
 from SphereAR.utils import requires_grad
-from distill_dmd2.distiller import SphereARDMD2Distiller
+from distill_dmd2.distiller import DISTILL_MODE, SphereARDMD2Distiller
 from distill_dmd2.heads import OneStepHead
 
 
@@ -77,6 +77,11 @@ def main(args):
     teacher = load_teacher(args, device)
     student_head = OneStepHead(teacher.head).to(device)
     checkpoint = torch.load(args.distill_ckpt, map_location="cpu", weights_only=False)
+    if checkpoint.get("distill_mode") != DISTILL_MODE:
+        raise ValueError(
+            f"{args.distill_ckpt} uses distill_mode={checkpoint.get('distill_mode')!r}; "
+            f"expected {DISTILL_MODE!r}."
+        )
     student_head.load_state_dict(checkpoint["student_head"], strict=True)
     student_head.eval()
 
@@ -163,7 +168,12 @@ if __name__ == "__main__":
     parser.add_argument("--sample-name", type=str, default="")
     parser.add_argument("--per-proc-batch-size", type=int, default=32)
     parser.add_argument("--num-fid-samples", type=int, default=50000)
-    parser.add_argument("--cfg-scale", type=float, default=1.0)
+    parser.add_argument(
+        "--cfg-scale",
+        type=float,
+        default=4.5,
+        help="Endpoint CFG scale applied to separately distilled cond/null tokens.",
+    )
     parser.add_argument(
         "--cfg-schedule", type=str, default="linear", choices=["linear", "constant"]
     )

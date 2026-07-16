@@ -34,7 +34,7 @@ from torch.utils.tensorboard import SummaryWriter
 from SphereAR.dataset import build_dataset
 from SphereAR.model import create_model, get_model_args
 from SphereAR.utils import create_logger, requires_grad
-from distill_dmd2.distiller import SphereARDMD2Distiller, unwrap_model
+from distill_dmd2.distiller import DISTILL_MODE, SphereARDMD2Distiller, unwrap_model
 from distill_dmd2.gan import (
     build_discriminator,
     discriminator_forward,
@@ -114,6 +114,7 @@ def save_checkpoint(
         "optimizer_fake": opt_fake.state_dict(),
         "epoch": epoch,
         "step": step,
+        "distill_mode": DISTILL_MODE,
         "args": args,
     }
     if discriminator is not None:
@@ -207,6 +208,18 @@ def load_distill_weights(
     source,
     require_stage_match,
 ):
+    checkpoint_mode = checkpoint.get("distill_mode")
+    if require_stage_match and checkpoint_mode != DISTILL_MODE:
+        raise ValueError(
+            f"{source} uses distill_mode={checkpoint_mode!r}; expected "
+            f"{DISTILL_MODE!r} for this branch."
+        )
+    if not require_stage_match and checkpoint_mode != DISTILL_MODE:
+        logger.warning(
+            f"Initializing head weights from distill_mode={checkpoint_mode!r}; "
+            "the weights will be reused, but optimization restarts from step 0 "
+            "under the separate conditional/unconditional objectives."
+        )
     unwrap_model(student_head).load_state_dict(checkpoint["student_head"], strict=True)
     unwrap_model(fake_score_head).load_state_dict(
         checkpoint["fake_score_head"], strict=True
@@ -308,6 +321,14 @@ def tensorboard_tag(key):
         "disc_loss": "loss/discriminator",
         "dm_grad_norm": "dmd/grad_norm",
         "dm_real_fake_gap": "dmd/teacher_fake_gap",
+        "dm_cond_grad_norm": "dmd/cond_grad_norm",
+        "dm_uncond_grad_norm": "dmd/uncond_grad_norm",
+        "dm_cond_loss": "loss/dm_cond",
+        "dm_uncond_loss": "loss/dm_uncond",
+        "dm_cond_real_fake_gap": "dmd/cond_teacher_fake_gap",
+        "dm_uncond_real_fake_gap": "dmd/uncond_teacher_fake_gap",
+        "fake_score_cond_loss": "loss/fake_score_cond",
+        "fake_score_uncond_loss": "loss/fake_score_uncond",
         "logits_real_mean": "gan/logits_real_mean",
         "logits_fake_mean": "gan/logits_fake_mean",
         "grad_student_norm": "grad/student_norm",
@@ -533,6 +554,10 @@ def main(args):
         "Student/score head flattened-token batch limit: "
         f"{args.head_token_batch_size}"
     )
+    logger.info(
+        "Distillation mode: separate conditional/unconditional branches; "
+        "CFG is applied only during autoregressive sampling."
+    )
 
     distiller = SphereARDMD2Distiller(
         teacher=teacher,
@@ -622,8 +647,9 @@ def main(args):
                             real_latents=real_latents,
                             requires_grad=do_generator_update,
                         )
+                        conditional_latents = generated_latents[0]
                         position_indices = sample_position_indices(
-                            generated_latents.shape[1],
+                            generated_latents.shape[2],
                             args.token_sample_size,
                             generated_latents.device,
                         )
@@ -637,7 +663,7 @@ def main(args):
                                     args,
                                     distiller,
                                     images=None,
-                                    latents=generated_latents,
+                                    latents=conditional_latents,
                                     classes=fake_classes,
                                     position_indices=position_indices,
                                 )
@@ -664,7 +690,7 @@ def main(args):
                         (student_loss * accum_scale).backward()
 
                     with torch.amp.autocast("cuda", dtype=ptdtype):
-                        fake_score_loss = distiller.fake_score_loss(
+                        fake_score_loss, fake_score_logs = distiller.fake_score_loss(
                             generated_latents.detach(), conds.detach(), position_indices
                         )
                     (fake_score_loss * accum_scale).backward()
@@ -676,7 +702,7 @@ def main(args):
                                     args,
                                     distiller,
                                     images=None,
-                                    latents=generated_latents.detach(),
+                                    latents=conditional_latents.detach(),
                                     classes=fake_classes,
                                     position_indices=position_indices,
                                 )
@@ -721,6 +747,7 @@ def main(args):
                     micro_logs = {
                         "fake_score_loss": fake_score_loss.detach(),
                         "disc_loss": disc_loss.detach(),
+                        **fake_score_logs,
                         **gan_logs,
                     }
                     if do_generator_update:
@@ -903,7 +930,15 @@ if __name__ == "__main__":
         default=-1,
         help="Number of raster positions used by DM/fake-score losses per step; <=0 uses all positions.",
     )
-    parser.add_argument("--cfg-scale", type=float, default=1.0)
+    parser.add_argument(
+        "--cfg-scale",
+        type=float,
+        default=4.5,
+        help=(
+            "CFG scale used only for preview/sampling. Training always distills "
+            "conditional and null branches separately."
+        ),
+    )
     parser.add_argument(
         "--head-token-batch-size",
         type=int,

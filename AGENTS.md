@@ -91,6 +91,31 @@ The current worktree implements DMD2-style one-step distillation under
   AR positions and the VAE decoder. It is compute distillation, not a one-step
   whole-image generator or parameter compression.
 
+### `dmd2-cond-uncond` branch semantics
+
+This branch intentionally replaces guided-in-loss DMD with separate
+conditional/unconditional distillation:
+
+- Training always constructs conditional and null AR conditions from the same
+  real latent prefix, independent of the requested sampling CFG scale.
+- The shared student head receives shared base noise and produces explicit
+  branch latents `[2,B,N,D]`: branch 0 is conditional and branch 1 is null.
+  Both branches are hyperspherically normalized separately.
+- Teacher and fake-score endpoints are evaluated separately under their matching
+  condition; there is no CFG combination in DM or fake-score training.
+- DM and fake-score losses are the equal average of conditional and null branch
+  losses. The class-conditional GAN uses only branch 0.
+- Checkpoints store `distill_mode="cond_uncond_separate"`. Full resume requires
+  that mode; weight-only `--init-from` may use older compatible head weights with
+  a warning. Sampling rejects checkpoints without the matching mode.
+- CFG is applied only during preview/sampling: generate individually normalized
+  conditional/null endpoints from shared noise, compute
+  `normalize(z_u + s_i * (z_c - z_u))`, then feed the same guided token to both
+  AR caches. CFG=1 takes a conditional-only fast path.
+- Important experimental limitation: matching the two marginal endpoint
+  distributions does not guarantee that endpoint CFG equals the teacher's
+  multi-step velocity CFG. The shared-noise coupling is learned only indirectly.
+
 Important files:
 
 - `distill_dmd2/distiller.py`: real-prefix conditions, one-step generation,

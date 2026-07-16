@@ -31,7 +31,7 @@ The default distillation baseline is:
 
 ```bash
 --token-sample-size 256
---cfg-scale 1.0
+--cfg-scale 4.5
 --cfg-schedule linear
 --gan-domain image
 --disc-type resnet
@@ -92,7 +92,7 @@ Use the model flag that matches the teacher checkpoint.
 
 Training always uses real prefixes. The VAE encodes the current real image batch, and the frozen AR trunk builds conditions from real-image latent prefixes.
 
-### Distillation CFG
+### Separate Branch Distillation and Sampling CFG
 
 Flags:
 
@@ -103,18 +103,25 @@ Flags:
 --cfg-schedule constant
 ```
 
-This CFG is used inside the distillation loss path:
+Training behavior is independent of these flags:
 
-- conditional/null score combination for the teacher and fake score heads
-- conditional/null student token prediction before VAE latent normalization
+- The conditional and null student branches share input noise but generate and
+  normalize separate hyperspherical tokens.
+- Teacher and fake-score predictions are evaluated independently under the
+  matching conditional/null AR condition.
+- DMD and fake-score losses average the two branch losses; there is no CFG
+  combination inside the training objective.
+- The existing class-conditional GAN sees only the conditional branch.
 
-Suggested comparisons:
+`--cfg-scale` and `--cfg-schedule` only control training previews and standalone
+autoregressive sampling. Sampling combines the separately distilled endpoints,
+normalizes the guided token, and feeds the same guided prefix to both AR paths.
+
+Suggested sampling comparisons:
 
 ```bash
-# Main baseline
 --cfg-scale 1.0
-
-# Guided distillation ablation
+--cfg-scale 2.0 --cfg-schedule linear
 --cfg-scale 4.5 --cfg-schedule linear
 --cfg-scale 4.5 --cfg-schedule constant
 ```
@@ -466,7 +473,7 @@ Start from:
 
 ```bash
 --token-sample-size 256
---cfg-scale 1.0
+--cfg-scale 4.5
 --disc-type resnet
 --gan-weight 3e-3
 --dfake-gen-update-ratio 5
@@ -481,15 +488,11 @@ Then sweep one axis at a time:
 --token-sample-size 128
 --token-sample-size -1
 
-# Teacher prefix sampling
---teacher-sample-steps 25
---teacher-sample-steps 50
---teacher-sample-steps 100
-
-# CFG
---teacher-sample-cfg-scale 1.0 --cfg-scale 1.0
---teacher-sample-cfg-scale 4.6 --cfg-scale 1.0
---teacher-sample-cfg-scale 4.6 --cfg-scale 4.5
+# Sampling CFG (training objective is unchanged)
+--cfg-scale 1.0
+--cfg-scale 2.0 --cfg-schedule linear
+--cfg-scale 4.5 --cfg-schedule linear
+--cfg-scale 4.5 --cfg-schedule constant
 
 # GAN strength
 --gan-domain image --gan-weight 3e-3
